@@ -1,0 +1,1 @@
+for f in plain color; do t0=$(date +%s%N); for i in 1 2 3; do cat $S/bench/$f.txt; done; printf '\e[c'; IFS= read -rs -d c _; t1=$(date +%s%N); echo $(( $(stat -c %s $S/bench/$f.txt)*3000/(t1-t0) )) >> $O/$2.$1.$f; done

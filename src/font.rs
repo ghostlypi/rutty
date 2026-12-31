@@ -1,0 +1,435 @@
+//! Font selection and glyph rasterisation. Every glyph becomes one or two cell-sized tiles.
+use crate::{boxdraw, fontconfig::Fontconfig};
+use skrifa::color::{Brush, ColorPainter, ColorStop, CompositeMode, Extend, Transform as FT};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::raw::TableProvider;
+use skrifa::raw::types::BoundingBox;
+use skrifa::{GlyphId, MetadataProvider};
+use std::sync::Arc;
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::zeno::{Angle, Format, Transform};
+use tiny_skia as sk;
+
+#[derive(Clone)]
+struct Face {
+    data: Arc<Vec<u8>>,
+    path: Arc<str>,
+    index: u32,
+    /// swash's table offset and cache key; reusing the key keeps its hinting cache warm.
+    offset: u32,
+    key: swash::CacheKey,
+    variations: Vec<(String, f32)>,
+    /// Italic was asked for but the font has none: lean the outline.
+    skew: bool,
+}
+
+impl Face {
+    fn swash(&self) -> swash::FontRef<'_> {
+        swash::FontRef { data: &self.data, offset: self.offset, key: self.key }
+    }
+    fn gid(&self, c: char) -> u16 {
+        self.swash().charmap().map(c)
+    }
+}
+
+/// Cell geometry in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub w: usize,
+    pub h: usize,
+    pub baseline: i32,
+    pub line_y: i32,
+    pub line_h: i32,
+    pub strike_y: i32,
+}
+
+/// A rasterised glyph, `cells * w` by `h` pixels.
+pub enum Tile {
+    Blank,
+    Mask(Vec<u8>),
+    Color(Vec<u8>), // premultiplied RGBA
+}
+
+pub struct Fonts {
+    fc: Fontconfig,
+    family: String,
+    faces: [Face; 4], // regular, bold, italic, bold italic
+    fallback: Vec<Face>,
+    ctx: ScaleContext,
+    ppem: f32,
+    pub m: Metrics,
+}
+
+fn load(fc: &Fontconfig, known: &[&Face], family: &str, bold: bool, italic: bool, ch: Option<char>, color: bool) -> Option<Face> {
+    let m = fc.find(family, bold, italic, ch, color)?;
+    let old = known.iter().find(|f| *f.path == *m.path);
+    let data = match old {
+        Some(f) => f.data.clone(),
+        None => Arc::new(std::fs::read(&m.path).ok()?),
+    };
+    let font = swash::FontRef::from_index(&data, m.index as usize)?;
+    let tag = |t: swash::Tag| String::from_utf8_lossy(&t.to_be_bytes()).into_owned();
+    // Set every axis: swash keeps the previous font's values when given none.
+    let mut variations: Vec<_> = font.variations().map(|a| (tag(a.tag()), a.default_value())).collect();
+    if let Some(inst) = (m.instance as usize).checked_sub(1).and_then(|i| font.instances().nth(i)) {
+        let axes = font.variations().zip(inst.values());
+        variations.extend(axes.map(|(a, v)| (tag(a.tag()), v)));
+    }
+    variations.extend(m.variations); // later settings win
+    // fontconfig reports the slant we asked for even when the file is upright.
+    let skew = italic && font.attributes().style() == swash::Style::Normal;
+    let (offset, key) = (font.offset, font.key);
+    Some(Face { data, path: m.path.into(), index: m.index, offset, key, variations, skew })
+}
+
+impl Fonts {
+    pub fn new(family: &str, ppem: f32) -> Result<Self, String> {
+        let fc = Fontconfig::new()?;
+        let regular = load(&fc, &[], family, false, false, None, false).ok_or("no usable font found")?;
+        let mut faces = vec![regular.clone()];
+        for (b, i) in [(true, false), (false, true), (true, true)] {
+            let known: Vec<&Face> = faces.iter().collect();
+            let f = load(&fc, &known, family, b, i, None, false);
+            faces.push(f.unwrap_or_else(|| regular.clone()));
+        }
+        let mut s = Self {
+            fc,
+            family: family.into(),
+            faces: faces.try_into().ok().unwrap(),
+            fallback: vec![],
+            ctx: ScaleContext::new(),
+            ppem,
+            m: Metrics { w: 1, h: 1, baseline: 0, line_y: 0, line_h: 1, strike_y: 0 },
+        };
+        s.set_size(ppem);
+        Ok(s)
+    }
+
+    pub fn set_size(&mut self, ppem: f32) {
+        self.ppem = ppem;
+        let f = &self.faces[0];
+        let font = f.swash();
+        let m = font.metrics(&[]).scale(ppem);
+        let adv = font.glyph_metrics(&[]).scale(ppem).advance_width(f.gid('0'));
+        let w = adv.round().max(1.0) as usize;
+        let h = (m.ascent + m.descent + m.leading).round().max(1.0) as usize;
+        let baseline = (m.ascent + m.leading / 2.0).round() as i32;
+        let line_h = (m.stroke_size.round() as i32).max(1);
+        let line_y = (baseline - m.underline_offset.round() as i32).clamp(0, h as i32 - line_h);
+        let strike_y = baseline - (m.strikeout_offset.round() as i32).max(1);
+        self.m = Metrics { w, h, baseline, line_y, line_h, strike_y };
+    }
+
+    /// Rasterise `c` plus combining marks into `cells` tiles.
+    pub fn render(&mut self, c: char, marks: &[char], style: usize, cells: usize) -> Tile {
+        let (w, h) = (self.m.w * cells, self.m.h);
+        if let Some(px) = boxdraw::draw(c, w, h, self.m.line_h as usize) {
+            return Tile::Mask(px);
+        }
+        let emoji = marks.contains(&'\u{fe0f}') || (cells == 2 && is_emoji(c) && !marks.contains(&'\u{fe0e}'));
+        let Some(face) = self.face_for(c, style, emoji) else { return Tile::Blank };
+        let gid = face.gid(c);
+        if let Some(px) = colr(&face, gid, w, h) {
+            return Tile::Color(px);
+        }
+        let mut buf = vec![0u8; w * h];
+        if let Some(color) = self.blit(&face, gid, w, h, &mut buf) {
+            return Tile::Color(color);
+        }
+        for &mark in marks.iter().filter(|m| !matches!(**m, '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}')) {
+            if let Some(face) = self.face_for(mark, style, false) {
+                let gid = face.gid(mark);
+                self.blit(&face, gid, w, h, &mut buf);
+            }
+        }
+        if buf.iter().all(|&v| v == 0) { Tile::Blank } else { Tile::Mask(buf) }
+    }
+
+    fn face_for(&mut self, c: char, style: usize, emoji: bool) -> Option<Face> {
+        if !emoji && self.faces[style].gid(c) != 0 {
+            return Some(self.faces[style].clone());
+        }
+        let is_color = |f: &Face| skrifa::FontRef::from_index(&f.data, f.index)
+            .is_ok_and(|r| r.colr().is_ok() || r.cbdt().is_ok() || r.sbix().is_ok());
+        if let Some(f) = self.fallback.iter().find(|f| f.gid(c) != 0 && (!emoji || is_color(f))) {
+            return Some(f.clone());
+        }
+        let known: Vec<&Face> = self.fallback.iter().chain(&self.faces).collect();
+        let family = if emoji { "emoji" } else { &self.family };
+        let f = load(&self.fc, &known, family, style & 1 != 0, style & 2 != 0, Some(c), emoji)?;
+        if f.gid(c) == 0 {
+            // Nothing has it: show the primary font's missing-glyph box.
+            return Some(self.faces[style].clone());
+        }
+        self.fallback.push(f.clone());
+        Some(f)
+    }
+
+    /// Draw an outline into `buf`, or return pixels if the glyph is a colour bitmap.
+    fn blit(&mut self, face: &Face, gid: u16, w: usize, h: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
+        let font = face.swash();
+        let own = self.faces.iter().any(|f| f.path == face.path);
+        // Fallback glyphs come from fonts with other proportions: shrink them to fit.
+        let adv = font.glyph_metrics(&[]).scale(self.ppem).advance_width(gid);
+        let fit = if own || adv <= w as f32 * 1.05 { 1.0 } else { w as f32 / adv };
+        let vars = face.variations.iter().map(|(k, v)| (k.as_str(), *v));
+        let mut scaler = self.ctx.builder(font).size(self.ppem * fit).hint(true).variations(vars).build();
+        let img = Render::new(&[Source::ColorBitmap(StrikeWith::BestFit), Source::Outline])
+            .format(Format::Alpha)
+            .transform(face.skew.then(|| Transform::skew(Angle::from_degrees(14.0), Angle::ZERO)))
+            .render(&mut scaler, gid)?;
+        let (iw, ih) = (img.placement.width as usize, img.placement.height as usize);
+        if iw == 0 || ih == 0 {
+            return None;
+        }
+        if img.content == swash::scale::image::Content::Color {
+            let mut src = img.data;
+            for p in src.chunks_exact_mut(4) {
+                for i in 0..3 {
+                    p[i] = (p[i] as u32 * p[3] as u32 / 255) as u8;
+                }
+            }
+            let src = sk::PixmapRef::from_bytes(&src, iw as u32, ih as u32)?;
+            let mut dst = sk::Pixmap::new(w as u32, h as u32)?;
+            let s = (w as f32 / iw as f32).min(h as f32 / ih as f32);
+            let t = sk::Transform::from_scale(s, s)
+                .post_translate((w as f32 - iw as f32 * s) / 2.0, (h as f32 - ih as f32 * s) / 2.0);
+            let paint = sk::PixmapPaint { quality: sk::FilterQuality::Bilinear, ..Default::default() };
+            dst.draw_pixmap(0, 0, src, &paint, t, None);
+            return Some(dst.take());
+        }
+        let center = if own { 0 } else { ((w as f32 - adv * fit) / 2.0).max(0.0) as i32 };
+        let (x0, y0) = (img.placement.left + center, self.m.baseline - img.placement.top);
+        for y in 0..ih {
+            let ty = y0 + y as i32;
+            if ty < 0 || ty >= h as i32 {
+                continue;
+            }
+            for x in 0..iw {
+                let tx = x0 + x as i32;
+                if tx >= 0 && tx < w as i32 {
+                    let d = &mut buf[ty as usize * w + tx as usize];
+                    *d = (*d).max(img.data[y * iw + x]);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32, 0x231a..=0x231b | 0x23e9..=0x23f3 | 0x25fd..=0x25fe | 0x2614..=0x2615 | 0x2648..=0x27bf
+        | 0x2b1b..=0x2b1c | 0x2b50 | 0x2b55 | 0x1f000..=0x1faff)
+}
+
+// --- COLR colour glyphs -------------------------------------------------------------------
+
+fn colr(face: &Face, gid: u16, w: usize, h: usize) -> Option<Vec<u8>> {
+    let font = skrifa::FontRef::from_index(&face.data, face.index).ok()?;
+    let gid = GlyphId::from(gid);
+    let glyph = font.color_glyphs().get(gid)?;
+    let size = skrifa::instance::Size::unscaled();
+    let loc = skrifa::instance::LocationRef::default();
+    let m = font.metrics(size, loc);
+    let adv = font.glyph_metrics(size, loc).advance_width(gid)?;
+    let (asc, desc) = (m.ascent, m.descent.abs());
+    let s = (w as f32 / adv).min(h as f32 / (asc + desc));
+    let base = sk::Transform::from_row(
+        s, 0.0, 0.0, -s,
+        (w as f32 - adv * s) / 2.0,
+        (h as f32 - (asc + desc) * s) / 2.0 + asc * s,
+    );
+    let mut p = Painter {
+        palette: font.color_palettes().get(0)?.colors().iter()
+            .map(|c| [c.red, c.green, c.blue, c.alpha]).collect(),
+        font,
+        transforms: vec![base],
+        clips: vec![],
+        layers: vec![(sk::Pixmap::new(w as u32, h as u32)?, sk::BlendMode::SourceOver)],
+    };
+    glyph.paint(loc, &mut p).ok()?;
+    Some(p.layers.swap_remove(0).0.take())
+}
+
+struct Painter<'a> {
+    font: skrifa::FontRef<'a>,
+    palette: Vec<[u8; 4]>,
+    transforms: Vec<sk::Transform>,
+    clips: Vec<sk::Mask>,
+    layers: Vec<(sk::Pixmap, sk::BlendMode)>,
+}
+
+struct Pen(sk::PathBuilder);
+
+impl OutlinePen for Pen {
+    fn move_to(&mut self, x: f32, y: f32) { self.0.move_to(x, y) }
+    fn line_to(&mut self, x: f32, y: f32) { self.0.line_to(x, y) }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) { self.0.quad_to(a, b, x, y) }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) { self.0.cubic_to(a, b, c, d, x, y) }
+    fn close(&mut self) { self.0.close() }
+}
+
+impl Painter<'_> {
+    fn top(&self) -> sk::Transform {
+        *self.transforms.last().unwrap()
+    }
+
+    fn clip(&mut self, path: Option<sk::Path>) {
+        let (w, h) = (self.layers[0].0.width(), self.layers[0].0.height());
+        let mut mask = self.clips.last().cloned();
+        let t = self.top();
+        match (path, &mut mask) {
+            (Some(p), Some(m)) => m.intersect_path(&p, sk::FillRule::Winding, true, t),
+            (Some(p), None) => {
+                let mut m = sk::Mask::new(w, h).unwrap();
+                m.fill_path(&p, sk::FillRule::Winding, true, t);
+                mask = Some(m);
+            }
+            (None, _) => mask = sk::Mask::new(w, h), // empty clip: nothing shows
+        }
+        self.clips.push(mask.unwrap());
+    }
+
+    fn color(&self, i: u16, alpha: f32) -> sk::Color {
+        // 0xffff means "text foreground"; emoji fonts barely use it, so black will do.
+        let [r, g, b, a] = self.palette.get(i as usize).copied().unwrap_or([0, 0, 0, 255]);
+        let mut c = sk::Color::from_rgba8(r, g, b, a);
+        c.apply_opacity(alpha);
+        c
+    }
+
+    fn stops(&self, s: &[ColorStop]) -> Vec<sk::GradientStop> {
+        s.iter().map(|s| sk::GradientStop::new(s.offset, self.color(s.palette_index, s.alpha))).collect()
+    }
+}
+
+fn spread(e: Extend) -> sk::SpreadMode {
+    match e {
+        Extend::Repeat => sk::SpreadMode::Repeat,
+        Extend::Reflect => sk::SpreadMode::Reflect,
+        _ => sk::SpreadMode::Pad,
+    }
+}
+
+impl ColorPainter for Painter<'_> {
+    fn push_transform(&mut self, t: FT) {
+        let m = sk::Transform::from_row(t.xx, t.yx, t.xy, t.yy, t.dx, t.dy);
+        self.transforms.push(self.top().pre_concat(m));
+    }
+    fn pop_transform(&mut self) {
+        self.transforms.pop();
+    }
+    fn push_clip_glyph(&mut self, gid: GlyphId) {
+        let mut pen = Pen(sk::PathBuilder::new());
+        let set = DrawSettings::unhinted(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+        if let Some(g) = self.font.outline_glyphs().get(gid) {
+            let _ = g.draw(set, &mut pen);
+        }
+        self.clip(pen.0.finish());
+    }
+    fn push_clip_box(&mut self, b: BoundingBox<f32>) {
+        let r = sk::Rect::from_ltrb(b.x_min, b.y_min, b.x_max, b.y_max);
+        self.clip(r.map(sk::PathBuilder::from_rect));
+    }
+    fn pop_clip(&mut self) {
+        self.clips.pop();
+    }
+    fn fill(&mut self, brush: Brush<'_>) {
+        let t = self.top();
+        let pt = |p: skrifa::raw::types::Point<f32>| sk::Point::from_xy(p.x, p.y);
+        let shader = match brush {
+            Brush::Solid { palette_index, alpha } => Some(sk::Shader::SolidColor(self.color(palette_index, alpha))),
+            Brush::LinearGradient { p0, p1, color_stops, extend } => {
+                sk::LinearGradient::new(pt(p0), pt(p1), self.stops(color_stops), spread(extend), t)
+            }
+            Brush::RadialGradient { c0, r0, c1, r1, color_stops, extend } => {
+                sk::RadialGradient::new(pt(c0), r0.max(0.0), pt(c1), r1.max(0.0), self.stops(color_stops), spread(extend), t)
+            }
+            Brush::SweepGradient { c0, start_angle, end_angle, color_stops, extend } => {
+                sk::SweepGradient::new(pt(c0), start_angle, end_angle, self.stops(color_stops), spread(extend), t)
+            }
+        };
+        let Some(shader) = shader else { return };
+        let paint = sk::Paint { shader, anti_alias: false, ..Default::default() };
+        let mask = self.clips.last();
+        let px = &mut self.layers.last_mut().unwrap().0;
+        let rect = sk::Rect::from_xywh(0.0, 0.0, px.width() as f32, px.height() as f32).unwrap();
+        px.fill_rect(rect, &paint, sk::Transform::identity(), mask);
+    }
+    fn push_layer(&mut self, mode: CompositeMode) {
+        use sk::BlendMode as B;
+        let mode = match mode {
+            CompositeMode::Clear => B::Clear,
+            CompositeMode::Src => B::Source,
+            CompositeMode::Dest => B::Destination,
+            CompositeMode::DestOver => B::DestinationOver,
+            CompositeMode::SrcIn => B::SourceIn,
+            CompositeMode::DestIn => B::DestinationIn,
+            CompositeMode::SrcOut => B::SourceOut,
+            CompositeMode::DestOut => B::DestinationOut,
+            CompositeMode::SrcAtop => B::SourceAtop,
+            CompositeMode::DestAtop => B::DestinationAtop,
+            CompositeMode::Xor => B::Xor,
+            CompositeMode::Plus => B::Plus,
+            CompositeMode::Screen => B::Screen,
+            CompositeMode::Overlay => B::Overlay,
+            CompositeMode::Darken => B::Darken,
+            CompositeMode::Lighten => B::Lighten,
+            CompositeMode::ColorDodge => B::ColorDodge,
+            CompositeMode::ColorBurn => B::ColorBurn,
+            CompositeMode::HardLight => B::HardLight,
+            CompositeMode::SoftLight => B::SoftLight,
+            CompositeMode::Difference => B::Difference,
+            CompositeMode::Exclusion => B::Exclusion,
+            CompositeMode::Multiply => B::Multiply,
+            CompositeMode::HslHue => B::Hue,
+            CompositeMode::HslSaturation => B::Saturation,
+            CompositeMode::HslColor => B::Color,
+            CompositeMode::HslLuminosity => B::Luminosity,
+            _ => B::SourceOver,
+        };
+        let (w, h) = (self.layers[0].0.width(), self.layers[0].0.height());
+        self.layers.push((sk::Pixmap::new(w, h).unwrap(), mode));
+    }
+    fn pop_layer(&mut self) {
+        let (top, blend_mode) = self.layers.pop().unwrap();
+        let paint = sk::PixmapPaint { blend_mode, ..Default::default() };
+        let mask = self.clips.last();
+        let below = &mut self.layers.last_mut().unwrap().0;
+        below.draw_pixmap(0, 0, top.as_ref(), &paint, sk::Transform::identity(), mask);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn styles_differ() {
+        let mut f = Fonts::new("monospace", 20.0).unwrap();
+        let mut ink = |style| match f.render('l', &[], style, 1) {
+            Tile::Mask(p) => p,
+            _ => panic!(),
+        };
+        let [r, b, i, bi] = [0, 1, 2, 3].map(&mut ink);
+        let sum = |p: &[u8]| p.iter().map(|&v| v as u32).sum::<u32>();
+        assert!(sum(&b) > sum(&r) * 11 / 10, "bold should be heavier");
+        assert!(r != i && b != bi && i != bi);
+        assert!(ink(0) == r, "bold must not leak into later regular glyphs");
+    }
+
+    #[test]
+    fn renders_text_emoji_and_wide() {
+        let mut f = Fonts::new("monospace", 20.0).unwrap();
+        assert!(f.m.w > 5 && f.m.h > f.m.w);
+        assert!(matches!(f.render('A', &[], 0, 1), Tile::Mask(_)));
+        assert!(matches!(f.render(' ', &[], 0, 1), Tile::Blank));
+        assert!(matches!(f.render('漢', &[], 0, 2), Tile::Mask(p) if p.len() == f.m.w * 2 * f.m.h));
+        let plain = f.render('e', &[], 0, 1);
+        let marked = f.render('e', &['\u{301}'], 0, 1);
+        assert!(matches!((plain, marked), (Tile::Mask(a), Tile::Mask(b)) if a != b));
+        let Tile::Color(p) = f.render('🦀', &[], 0, 2) else { panic!("emoji should be coloured") };
+        let red = p.chunks(4).filter(|p| p[3] > 200 && p[0] > p[2]).count();
+        assert!(red > 50, "crab should be mostly red/orange, got {red} px");
+    }
+}

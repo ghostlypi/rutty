@@ -1,0 +1,42 @@
+[package]
+name = "rutty"
+version = "0.1.5"
+edition = "2024"
+description = "A small, fast Vulkan terminal for Wayland"
+
+[dependencies]
+ash = "0.38"
+ash-window = "0.13"
+base64 = "0.22"
+libc = "0.2"
+libloading = "0.8"
+memchr = "2"
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }
+png = "0.18"
+polling = "3"
+rutty-term = { path = "term" }
+serde_json = "1"
+skrifa = "0.50"
+smithay-clipboard = "0.7"
+swash = "0.2"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+toml = "0.9"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+
+[build-dependencies]
+naga = { version = "31", features = ["wgsl-in", "spv-out"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[workspace]
+members = ["term", "view"]
+default-members = [".", "view"]
+exclude = ["term/compare", "zellij"]

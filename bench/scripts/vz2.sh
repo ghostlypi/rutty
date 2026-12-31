@@ -1,0 +1,4 @@
+. $S/env.sh; start vz; export ZELLIJ_SOCKET_DIR=$S/sock2 XDG_CACHE_HOME=$S/zx/cache XDG_DATA_HOME=$S/zx/data XDG_CONFIG_HOME=$S/zx/config; mkdir -p $S/sock2; Z=/tmp/claude-1000/s/399291058989/scratchpad/inst/lib/rutty/zellij
+( sleep 2.5; $Z -s ruttyvz action new-pane -d right -- bash -c "python3 -I /home/pi/Sandbox/rutty/tools/show.py $S/clip.mp4 --mute 2>$S/vz.err; sleep 20"; sleep 9.5; $Z -s ruttyvz action dump-screen --path $S/vz.n ) >/dev/null 2>&1 &
+(sleep 6; for i in 1 2 3; do for p in $(pgrep -f 'ruttyvz|rutty.*--gpu auto --stats.*vz.ppm|sock2'); do echo "$(cat /proc/$p/comm) $(awk '{print $14+$15}' /proc/$p/stat)"; done | sort | tr '\n' ';'; echo; sleep 2; done) &
+timeout 25 $R --gpu auto --stats --screenshot $S/vz.ppm 14500 -e $Z -s ruttyvz > $S/vz.log 2>&1; grep -E 'GPU ms|between|rror' $S/vz.log; tail -n 5 $S/vz.n; cat $S/vz.err; $Z kill-session ruttyvz; $Z delete-session --force ruttyvz; stop vz; png $S/vz.ppm $S/vz.png

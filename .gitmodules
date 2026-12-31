@@ -1,0 +1,11 @@
+[submodule "term"]
+	path = term
+	url = ../rutty-terminal.git
+[submodule "view"]
+	path = view
+	url = ../rutty-viewer.git
+[submodule "zellij"]
+	path = zellij
+	url = ../zellij.git
+	branch = rutty
+	shallow = true
