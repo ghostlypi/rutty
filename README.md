@@ -93,4 +93,8 @@ rutty stands on other people's work:
 **Tests:** cases from [Ghostty](https://github.com/ghostty-org/ghostty) (MIT), [libvterm](https://github.com/neovim/libvterm) (MIT, by Paul Evans) and [Alacritty](https://github.com/alacritty/alacritty) (Apache 2.0) keep the emulator honest; their licences are in `term/tests/LICENSES`. The window tests run on GNOME's [Mutter](https://gitlab.gnome.org/GNOME/mutter).\
 **Bundled:** [Zellij](https://github.com/zellij-org/zellij) (MIT), with three changes of ours.
 
+## License
+
+[BSD 3-Clause](LICENSE), and so are the emulator and the viewer. The bundled Zellij stays under its MIT licence.
+
 [^1]: In `log` mode, once you scroll back to read: when the scrollback is full, the program waits for you instead of pushing lines out. Otherwise rutty keeps as many lines as your history setting allows.

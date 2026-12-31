@@ -6,8 +6,8 @@ Name:           rutty
 Version:        %{rutty_version}
 Release:        1%{?dist}
 Summary:        A fast Vulkan terminal for Wayland
-# No licence has been chosen for rutty itself. The rest: libraries and Zellij.
-License:        LicenseRef-Not-Chosen AND Apache-2.0 AND MIT
+# rutty itself is BSD-3-Clause. The rest: the libraries built into it, and Zellij.
+License:        BSD-3-Clause AND BSD-2-Clause AND Apache-2.0 AND MIT AND ISC AND Zlib AND Unicode-3.0
 Source0:        rutty-%{version}.tar.gz
 ExclusiveArch:  x86_64
 BuildRequires:  desktop-file-utils
@@ -45,7 +45,7 @@ install -Dpm644 assets/rutty.desktop %{buildroot}%{_datadir}/applications/rutty.
 install -Dpm644 assets/rutty-circle.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/rutty.svg
 install -Dpm644 assets/rutty.metainfo.xml %{buildroot}%{_metainfodir}/rutty.metainfo.xml
 mkdir licenses
-cp bundle/LICENSE-zellij.md licenses/
+cp LICENSE bundle/LICENSE-zellij.md licenses/
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/rutty.desktop

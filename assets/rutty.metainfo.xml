@@ -4,7 +4,7 @@
   <name>rutty</name>
   <summary>A fast Vulkan terminal</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>LicenseRef-proprietary</project_license>
+  <project_license>BSD-3-Clause</project_license>
   <description>
     <p>rutty is a small terminal for Wayland, drawn by the graphics card. Nothing is drawn while nothing changes.</p>
     <p>It comes with a viewer for pictures and video, rutty-view, and with the Zellij terminal multiplexer.</p>
