@@ -1,6 +1,6 @@
 //! Turns the terminal grid into the GPU's cell array, tracking exactly which rows changed.
 use crate::config::dim;
-use crate::font::{Fonts, Tile};
+use crate::font::{Fonts, Piece, Tile};
 use crate::graphics::{Tag, parse_tag};
 use rutty_term::{Color, Listener, Point, Span as Selected, Term, attr};
 use std::collections::HashMap;
@@ -15,6 +15,30 @@ pub struct Cell(pub [u32; 4]);
 
 const COLOR: u32 = 1 << 16;
 const UNSET: u32 = u32::MAX;
+const ALONE: u32 = u32::MAX;
+/// Enough for several full screens of nothing but symbols.
+const MAX_JOINED: usize = 1 << 17;
+
+/// What can be part of a ligature: ASCII without letters, digits and spaces.
+const SYMBOLS: [bool; 128] = {
+    let mut s = [false; 128];
+    let mut i = 0;
+    while i < 128 {
+        s[i] = (i as u8).is_ascii_punctuation();
+        i += 1;
+    }
+    s
+};
+
+/// Symbols of one look next to each other.
+#[derive(Clone, Copy)]
+struct Run {
+    from: usize,
+    to: usize,
+    look: u64,
+    style: usize,
+}
+const NO_RUN: Run = Run { from: 0, to: 0, look: 0, style: 0 };
 pub const MASK_SIZE: usize = 2048;
 pub const COLOR_SIZE: usize = 1024;
 
@@ -52,6 +76,11 @@ pub struct Atlas {
     ascii: [[u32; 128]; 4],
     map: HashMap<(char, u32), u32, BuildHasherDefault<Mul>>,
     marked: HashMap<(char, u32, Vec<char>), u32>,
+    pieces: HashMap<(usize, Vec<Piece>), u32>,
+    /// For symbols in a row, the glyph of each: `ALONE` if it is as usual.
+    joined: HashMap<(usize, Vec<u8>), Box<[u32]>>,
+    /// Characters in `joined`.
+    kept: usize,
     next: [u32; 2],
     limit: [u32; 2],
     cols: [u32; 2],
@@ -72,6 +101,9 @@ impl Atlas {
             ascii: [[UNSET; 128]; 4],
             map: HashMap::default(),
             marked: HashMap::new(),
+            pieces: HashMap::new(),
+            joined: HashMap::new(),
+            kept: 0,
             next: [1; 2], // slot 0 means "no glyph"
             limit: [n0, n1],
             cols: [c0.max(1), c1.max(1)],
@@ -113,6 +145,29 @@ impl Atlas {
             self.ascii[style][c as usize] = g;
         }
         g
+    }
+
+    /// The glyphs for symbols that stand next to each other.
+    fn join(&mut self, fonts: &mut Fonts, key: &(usize, Vec<u8>)) -> &[u32] {
+        if !self.joined.contains_key(key) {
+            if self.kept > MAX_JOINED {
+                self.joined.clear();
+                self.kept = 0;
+            }
+            let (style, text) = key;
+            let glyphs = fonts.join(text, *style).into_iter().map(|p| {
+                let k = (*style, p?);
+                Some(self.pieces.get(&k).copied().unwrap_or_else(|| {
+                    let g = self.add(fonts.render_pieces(&k.1, *style), 1);
+                    self.pieces.insert(k, g);
+                    g
+                }))
+            });
+            let glyphs = glyphs.map(|g| g.unwrap_or(ALONE)).collect();
+            self.kept += text.len();
+            self.joined.insert(key.clone(), glyphs);
+        }
+        &self.joined[key]
     }
 
     fn add(&mut self, tile: Tile, cells: usize) -> u32 {
@@ -182,6 +237,13 @@ pub struct Screen {
     /// None while nothing is being composed.
     pub compose: Option<Compose>,
     composed: Option<Compose>,
+    /// Row and column of the program's cursor: a ligature there shows its characters.
+    pub cursor: Option<(usize, usize)>,
+    split: Option<(usize, usize)>,
+    /// Rows with ligatures.
+    joins: Vec<bool>,
+    runs: Vec<Run>,
+    key: (usize, Vec<u8>),
     /// The composing cursor's column.
     pub compose_col: Option<usize>,
     all: bool,
@@ -233,6 +295,11 @@ impl Screen {
             compose: None,
             composed: None,
             compose_col: None,
+            cursor: None,
+            split: None,
+            joins: vec![],
+            runs: vec![],
+            key: Default::default(),
             all: true,
         }
     }
@@ -251,6 +318,7 @@ impl Screen {
             self.stale = vec![0xff; rows];
             self.tags = vec![vec![]; rows];
             self.text = vec![vec![]; rows];
+            self.joins = vec![false; rows];
         }
         self.spans.clear();
         self.spans.resize(rows, CLEAN);
@@ -263,6 +331,14 @@ impl Screen {
         all |= term.changes(|r| if r < 1024 { damaged[r / 64] |= 1 << (r % 64) } else { far = true });
         all |= far;
 
+        if self.cursor != self.split {
+            for r in [self.cursor, self.split].into_iter().flatten().map(|c| c.0) {
+                if self.joins.get(r) == Some(&true) {
+                    if r < 1024 { damaged[r / 64] |= 1 << (r % 64) } else { all = true }
+                }
+            }
+            self.split = self.cursor;
+        }
         if self.compose != self.composed {
             for r in [&self.compose, &self.composed].into_iter().flatten().map(|c| c.row) {
                 if r < 1024 { damaged[r / 64] |= 1 << (r % 64) } else { all = true }
@@ -304,6 +380,8 @@ impl Screen {
             term.read(line, &mut row);
             self.line.clear();
             self.tags[r].clear();
+            self.runs.clear();
+            let mut run = NO_RUN;
             let mut prev = 0;
             for (c, &cell) in row.iter().enumerate() {
                 if style != Some(cell.style_bits()) {
@@ -327,6 +405,17 @@ impl Screen {
                         text => {
                             let style = (f & attr::BOLD != 0) as usize | ((f & attr::ITALIC != 0) as usize) << 1;
                             let marks = term.cluster(cell).get(1..);
+                            if (text as usize) < 128 && SYMBOLS[text as usize] && marks.is_none() && fonts.joins(style) {
+                                let look = cell.style_bits();
+                                if run.to == c && run.look == look {
+                                    run.to = c + 1;
+                                } else {
+                                    if run.to - run.from > 1 {
+                                        self.runs.push(run);
+                                    }
+                                    run = Run { from: c, to: c + 1, look, style };
+                                }
+                            }
                             self.atlas.get(fonts, text, style, 1 + cell.is_wide() as usize, marks)
                         }
                     }
@@ -346,7 +435,15 @@ impl Screen {
                 }
                 self.line.push(Cell([glyph, fg, bg, deco]));
             }
-            if self.compose.as_ref().is_some_and(|c| c.row == r) {
+            if run.to - run.from > 1 {
+                self.runs.push(run);
+            }
+            let composing = self.compose.as_ref().is_some_and(|c| c.row == r);
+            self.joins[r] = false;
+            if !self.runs.is_empty() && !composing {
+                self.join(r, term, &row, fonts);
+            }
+            if composing {
                 self.overlay(&row, ctx.color(Color::Default, false, 256), ctx.color(Color::Default, false, 257), fonts);
             }
             self.text[r].clear();
@@ -369,6 +466,30 @@ impl Screen {
         }
         self.row = row;
         range
+    }
+
+    /// Puts the ligatures into `line`.
+    fn join<L: Listener>(&mut self, r: usize, term: &Term<L>, row: &[rutty_term::Cell], fonts: &mut Fonts) {
+        let cursor = self.cursor.filter(|c| c.0 == r).map(|c| c.1);
+        for run in &self.runs {
+            self.key.0 = run.style;
+            self.key.1.clear();
+            self.key.1.extend(row[run.from..run.to].iter().map(|c| term.char(*c) as u8));
+            let glyphs = self.atlas.join(fonts, &self.key);
+            // Around the cursor, up to the next character that is not part of one.
+            let mut whole = 0..0;
+            if let Some(c) = cursor.and_then(|c| c.checked_sub(run.from)).filter(|c| *c < glyphs.len()) {
+                self.joins[r] |= glyphs[c] != ALONE;
+                let from = glyphs[..c].iter().rposition(|g| *g == ALONE).map_or(0, |i| i + 1);
+                let to = glyphs[c..].iter().position(|g| *g == ALONE).map_or(glyphs.len(), |i| c + i);
+                whole = from..to;
+            }
+            for (i, g) in glyphs.iter().enumerate().filter(|(i, g)| **g != ALONE && !whole.contains(i)) {
+                let cell = &mut self.line[run.from + i].0[0];
+                *cell = *cell & !0x1ffff | g;
+                self.joins[r] = true;
+            }
+        }
     }
 
     /// Puts what is being composed into `line`.
@@ -442,6 +563,44 @@ mod tests {
         // Rewriting identical content is not a change.
         parser.advance(&mut term, b"\x1b[3;5HA");
         assert_eq!(s.update(&mut term, &palette, &mut fonts), None);
+    }
+
+    #[test]
+    fn ligatures_come_and_go() {
+        let mut fonts = Fonts::joining(16.0);
+        let mut term = Term::new(Default::default(), Size { cols: 12, lines: 3 }, ());
+        let palette = std::array::from_fn(|i| i as u32);
+        let mut s = Screen::new((fonts.m.w, fonts.m.h));
+        let mut parser = Parser::new();
+        // Which cells of the first row are not the letter's own glyph.
+        let joined = |s: &Screen, text: &str| -> Vec<usize> {
+            let own = |i: usize| s.atlas.ascii[0][text.as_bytes()[i] as usize];
+            (0..text.len()).filter(|i| text.as_bytes()[*i] != b' ' && s.cells[*i].0[0] & 0x1ffff != own(*i)).collect()
+        };
+        parser.advance(&mut term, b"a=>b != c\r\n");
+        s.update(&mut term, &palette, &mut fonts);
+        assert_eq!(joined(&s, "a=>b != c"), [1, 2, 5, 6]);
+        // The cursor takes one apart, and only that one.
+        s.cursor = Some((0, 2));
+        assert_eq!(s.update(&mut term, &palette, &mut fonts), Some((0, 1)));
+        assert_eq!((joined(&s, "a=>b != c"), s.spans[0]), (vec![5, 6], (1, 3)));
+        s.cursor = Some((0, 3));
+        s.update(&mut term, &palette, &mut fonts);
+        assert_eq!(joined(&s, "a=>b != c"), [1, 2, 5, 6]);
+        // Moving elsewhere draws nothing.
+        s.cursor = Some((2, 0));
+        s.update(&mut term, &palette, &mut fonts);
+        s.cursor = Some((2, 1));
+        assert_eq!(s.update(&mut term, &palette, &mut fonts), None);
+        // Colors divide them, and an underline stays.
+        parser.advance(&mut term, b"\x1b[H\x1b[2K=\x1b[31m>\x1b[4m=>");
+        s.update(&mut term, &palette, &mut fonts);
+        assert_eq!(joined(&s, "=>=>"), [2, 3]);
+        assert_eq!([0, 1, 2, 3].map(|i| s.cells[i].0[0] >> 17), [0, 0, 1, 1]);
+        fonts.no_ligatures();
+        s.reset_glyphs((fonts.m.w, fonts.m.h));
+        s.update(&mut term, &palette, &mut fonts);
+        assert!(joined(&s, "=>=>").is_empty());
     }
 
     #[test]

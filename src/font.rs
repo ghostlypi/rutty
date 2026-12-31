@@ -5,6 +5,7 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::raw::types::BoundingBox;
 use skrifa::{GlyphId, MetadataProvider};
+use std::collections::HashMap;
 use std::sync::Arc;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::shape::ShapeContext;
@@ -60,8 +61,16 @@ pub struct Fonts {
     ctx: ScaleContext,
     shaper: ShapeContext,
     ppem: f32,
+    /// Which of `faces` join characters, as `=>` into an arrow.
+    joins: [bool; 4],
+    /// Left edge and width of the glyphs in ligatures.
+    extents: HashMap<(usize, u16), (i32, i32)>,
     pub m: Metrics,
 }
+
+/// One glyph of a ligature: which, how many cells to the right it starts, and by how many
+/// pixels it is moved from there.
+pub type Piece = (u16, i16, [i16; 2]);
 
 fn load(fc: &Fontconfig, known: &[&Face], family: &str, bold: bool, italic: bool, ch: Option<char>, color: Option<bool>) -> Option<Face> {
     let m = fc.find(family, bold, italic, ch, color)?;
@@ -102,14 +111,125 @@ impl Fonts {
             fallback: vec![],
             ctx: ScaleContext::new(), shaper: ShapeContext::new(),
             ppem,
+            joins: [false; 4],
+            extents: HashMap::new(),
             m: Metrics { w: 1, h: 1, baseline: 0, line_y: 0, line_h: 1, strike_y: 0 },
         };
+        s.find_joins();
         s.set_size(ppem);
         Ok(s)
     }
 
+    fn find_joins(&mut self) {
+        self.joins = std::array::from_fn(|i| {
+            let mut features = self.faces[i].swash().features();
+            features.any(|f| [b"calt", b"liga", b"clig"].iter().any(|t| f.tag() == swash::tag_from_bytes(t)))
+        });
+    }
+
+    /// With the font in `tests/fonts`, which has ligatures.
+    #[cfg(test)]
+    pub fn joining(ppem: f32) -> Self {
+        let mut s = Self::new("monospace", ppem).unwrap();
+        let data = Arc::new(include_bytes!("../tests/fonts/FiraCode-ASCII.ttf").to_vec());
+        let swash::FontRef { offset, key, .. } = swash::FontRef::from_index(&data, 0).unwrap();
+        s.faces.fill(Face { path: "test".into(), index: 0, offset, key, variations: vec![], skew: false, data });
+        s.find_joins();
+        s.set_size(ppem);
+        s
+    }
+
+    pub fn no_ligatures(&mut self) {
+        self.joins = [false; 4];
+    }
+    pub fn joins(&self, style: usize) -> bool {
+        self.joins[style]
+    }
+
+    /// What the font makes of `text`, one ASCII character per cell: for each cell the glyphs that
+    /// show in it, or nothing where the character looks as it does alone.
+    pub fn join(&mut self, text: &[u8], style: usize) -> Vec<Option<Vec<Piece>>> {
+        let mut out = vec![None; text.len()];
+        let face = self.faces[style].clone();
+        // Cells here are whole pixels, so count in the font's own.
+        let advance = self.advance(&face, face.gid('=')).max(1.0);
+        let own: Vec<u16> = text.iter().map(|c| face.gid(*c as char)).collect();
+        if own.contains(&0) {
+            return out;
+        }
+        let vars = face.variations.iter().map(|(k, v)| (k.as_str(), *v));
+        let mut s = self.shaper.builder(face.swash()).script(swash::text::Script::Latin).size(self.ppem).variations(vars).build();
+        s.add_str(std::str::from_utf8(text).unwrap_or_default());
+        let (mut glyphs, mut x) = (vec![], 0.0);
+        s.shape_with(|part| {
+            for g in part.glyphs {
+                let cell = ((x / advance).round() as usize).min(text.len() - 1);
+                glyphs.push((g.id, cell, [g.x.round() as i16, g.y.round() as i16]));
+                x += g.advance;
+            }
+        });
+        let mut alone = vec![0; text.len()];
+        glyphs.iter().for_each(|g| alone[g.1] += 1);
+        let mut parts: Vec<Vec<Piece>> = vec![vec![]; text.len()];
+        let mut joined = vec![false; text.len()];
+        for &(gid, cell, at) in &glyphs {
+            if gid == own[cell] && at == [0; 2] && alone[cell] == 1 {
+                parts[cell].push((gid, 0, at));
+                continue;
+            }
+            joined[cell] = true;
+            let (left, width) = match self.extents.get(&(style, gid)) {
+                Some(e) => *e,
+                None => {
+                    let e = self.piece(&face, gid).map_or((0, 0), |i| (i.placement.left, i.placement.width as i32));
+                    self.extents.insert((style, gid), e);
+                    e
+                }
+            };
+            if width == 0 {
+                continue;
+            }
+            let left = left + at[0] as i32;
+            let (w, right) = (self.m.w as i32, left + width);
+            for c in (left.div_euclid(w)..=(right - 1).div_euclid(w)).map(|d| cell as i32 + d) {
+                if let Some(p) = parts.get_mut(c as usize) {
+                    p.push((gid, (cell as i32 - c) as i16, at));
+                    joined[c as usize] = true;
+                }
+            }
+        }
+        // A character that went into another without a glyph of its own.
+        alone.iter().enumerate().filter(|(_, n)| **n == 0).for_each(|(c, _)| joined[c] = true);
+        for ((o, p), _) in out.iter_mut().zip(parts).zip(joined).filter(|(_, j)| *j) {
+            *o = Some(p);
+        }
+        out
+    }
+
+    /// Stretched to the width of a cell, which is rounded, or the parts of a long arrow would not meet.
+    fn piece(&mut self, face: &Face, gid: u16) -> Option<swash::scale::image::Image> {
+        let stretch = self.m.w as f32 / self.advance(face, face.gid('=')).max(1.0);
+        let vars = face.variations.iter().map(|(k, v)| (k.as_str(), *v));
+        let mut scaler = self.ctx.builder(face.swash()).size(self.ppem).hint(true).variations(vars).build();
+        let lean = if face.skew { Transform::skew(Angle::from_degrees(14.0), Angle::ZERO) } else { Transform::IDENTITY };
+        Render::new(&[Source::Outline]).format(Format::Alpha).transform(Some(lean.then(&Transform::scale(stretch, 1.0)))).render(&mut scaler, gid)
+    }
+
+    /// One cell of a ligature.
+    pub fn render_pieces(&mut self, pieces: &[Piece], style: usize) -> Tile {
+        let face = self.faces[style].clone();
+        let mut buf = vec![0u8; self.m.w * self.m.h];
+        for &(gid, cell, [x, y]) in pieces {
+            if let Some(i) = self.piece(&face, gid) {
+                self.stamp(&i, cell as i32 * self.m.w as i32 + x as i32, y as i32, self.m.w, self.m.h, &mut buf);
+            }
+        }
+        if buf.iter().all(|&v| v == 0) { Tile::Blank } else { Tile::Mask(buf) }
+    }
+
     pub fn set_size(&mut self, ppem: f32) {
         self.ppem = ppem;
+        self.extents.clear();
         let f = &self.faces[0];
         let font = f.swash();
         let m = font.metrics(&[]).scale(ppem);
@@ -244,7 +364,14 @@ impl Fonts {
         }
         let center = if own { 0 } else { ((w as f32 - adv * fit) / 2.0).max(0.0) as i32 };
         let (dx, dy) = ((x * fit).round() as i32, (y * fit).round() as i32);
-        let (x0, y0) = (img.placement.left + center + dx, self.m.baseline - img.placement.top - dy);
+        self.stamp(&img, center + dx, dy, w, h, buf);
+        None
+    }
+
+    /// Adds `img`, moved by `dx` and `dy`, to a picture of `w` by `h`.
+    fn stamp(&self, img: &swash::scale::image::Image, dx: i32, dy: i32, w: usize, h: usize, buf: &mut [u8]) {
+        let (iw, ih) = (img.placement.width as usize, img.placement.height as usize);
+        let (x0, y0) = (img.placement.left + dx, self.m.baseline - img.placement.top - dy);
         for y in 0..ih {
             let ty = y0 + y as i32;
             if ty < 0 || ty >= h as i32 {
@@ -258,7 +385,6 @@ impl Fonts {
                 }
             }
         }
-        None
     }
 }
 
@@ -461,6 +587,25 @@ mod tests {
         assert!(sum(&b) > sum(&r) * 11 / 10, "bold should be heavier");
         assert!(r != i && b != bi && i != bi);
         assert!(ink(0) == r, "bold must not leak into later regular glyphs");
+    }
+
+    #[test]
+    fn symbols_join() {
+        let mut f = Fonts::joining(20.0);
+        assert!(f.joins(0));
+        let mut joined = |s: &str| f.join(s.as_bytes(), 0).iter().map(|p| p.is_some() as u8).collect::<Vec<_>>();
+        assert_eq!(joined("=>"), [1, 1]);
+        assert_eq!(joined("(=>)"), [0, 1, 1, 0]);
+        assert_eq!(joined("();,"), [0; 4]);
+        assert_eq!(joined("=="), [1, 1]);
+        assert_eq!(joined("="), [0]);
+        // The parts of a long line meet: every column of it has ink, at the ends of cells too.
+        let line = f.join(b"==========", 0);
+        for p in line[1..9].iter().map(|p| p.clone().unwrap()) {
+            let Tile::Mask(px) = f.render_pieces(&p, 0) else { panic!("part of a line is blank") };
+            let w = f.m.w;
+            assert!((0..w).all(|x| px.iter().skip(x).step_by(w).any(|v| *v > 100)), "a gap in the line");
+        }
     }
 
     #[test]

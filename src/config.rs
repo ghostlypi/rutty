@@ -128,6 +128,7 @@ pub struct Config {
     pub graphemes: bool,
     /// Programs may read the clipboard.
     pub clipboard_read: bool,
+    pub ligatures: bool,
     pub columns: usize,
     pub lines: usize,
     pub padding: u32,
@@ -247,6 +248,7 @@ impl Config {
             shell,
             history: int("scrolling.history", 10_000).min(100_000) as usize,
             clipboard_read,
+            ligatures: get(t, "font.ligatures").and_then(Value::as_bool).unwrap_or(true),
             graphemes: get(t, "terminal.grapheme_clusters").and_then(Value::as_bool).unwrap_or(true),
             columns: int("window.dimensions.columns", 0).min(1000) as usize,
             lines: int("window.dimensions.lines", 0).min(1000) as usize,

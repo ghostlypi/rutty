@@ -98,6 +98,14 @@ in the `output.mode` that was configured when the session was started. This need
 that ships with rutty, in the session as well as in the window. It also
 follows the window's `fps`, up to 1000. With several windows on one session, the fastest counts.
 
+## Ligatures
+
+With a font that has them, such as Fira Code, JetBrains Mono or Cascadia Code, symbols like `=>` and `!=` are
+drawn as one. At the cursor you see the characters themselves. Letters are never joined, nor are
+symbols that differ in color or style. This turns it off:
+
+    "font": { "ligatures": false }
+
 ## Emoji and accents
 
 What belongs together is one character: families, flags, skin tones, keycaps, and the syllables of
@@ -200,4 +208,4 @@ window then one row, and reports GPU busy time and FPS.
 
 ## Not supported
 
-X11, ligatures, animated images, and images behind text (they are drawn on top).
+X11, animated images, and images behind text (they are drawn on top).

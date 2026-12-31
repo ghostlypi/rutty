@@ -286,6 +286,59 @@ def pictures_scroll_with_text(s):
 FLOOD = "import sys,time\nn=0; f=open(%r,'w')\nwhile 1:\n    sys.stdout.write(''.join(f'line {i}\\n' for i in range(n,n+200))); n+=200; f.seek(0); f.write(f'{n} '); f.flush()"
 
 
+JOINING = "[font]\nsize = 12\nligatures = %s\n[font.normal]\nfamily = \"Fira Code\"\n"
+
+
+def joining_font(s):
+    os.makedirs(s.path("data/fonts"), exist_ok=True)
+    shutil.copy(ROOT + "/tests/fonts/FiraCode-ASCII.ttf", s.path("data/fonts"))
+
+
+@test
+def ligatures(s):
+    joining_font(s)
+    show = lambda text, on="true": s.picture("-e", "sh", "-c", f"cat {s.write('t', text)}; sleep 60", config=JOINING % on)
+    text = "\x1b[?25l=> = >\r\n=> = >"
+    p, off = show(text), show(text, "false")
+    assert p.pixels(0, 0, 2) != off.pixels(0, 0, 2), "an arrow"
+    assert p.pixels(0, 3, 3) == off.pixels(0, 3, 3), "but not from what stands alone"
+    assert off.pixels(0, 0) == off.pixels(0, 3), "without ligatures it is just the character"
+    # The cursor (a block, at the = of the first line) shows what is really there.
+    c = show("=> = >\r\n=> = >\x1b[H")
+    assert c.pixels(0, 1) == off.pixels(0, 1), "beside the cursor is a plain >"
+    assert c.pixels(1, 0, 2) == p.pixels(1, 0, 2), "the arrow below stays one"
+
+
+@test
+def ligatures_in_zellij(s):
+    zellij = ROOT + "/bundle/zellij"
+    if not os.path.exists(zellij):
+        raise Skip("run ./bundle-zellij.sh")
+    joining_font(s)
+    name = f"t{os.getpid()}l"
+    do = lambda *a: subprocess.run([zellij, *a], env=s.env, capture_output=True, text=True, timeout=10)
+    os.mkdir(s.path("config/zellij"))
+    s.write("config/zellij/config.kdl", "show_startup_tips false\nshow_release_notes false\n")
+    s.write("go", "clear; printf '\\n=> = >\\n'; touch shown; sleep 60\n")
+    shell = f"""[terminal.shell]\nprogram = "bash"\nargs = ["--norc", "-c", "exec zellij -s {name}"]"""
+
+    def go():
+        until(lambda: name in do("list-sessions", "-ns").stdout, 10, "a session")
+        time.sleep(1)
+        for _ in range(5):  # the first keys can go to its welcome screen
+            s.type("sh go\n")
+            time.sleep(0.5)
+            if os.path.exists(s.path("shown")):
+                break
+    try:
+        p = s.picture("--working-directory", s.dir, after=6000, do=go, config=JOINING % "true" + shell)
+    finally:
+        do("delete-session", "--force", name)
+    alone = s.picture("-e", "sh", "-c", f"cat {s.write('t', chr(27) + '[?25l=> = >')}; sleep 60", config=JOINING % "true")
+    want = alone.pixels(0, 0, 6)
+    assert any(p.pixels(l, c, 6) == want for l in range(6) for c in range(3)), "the same arrow through Zellij"
+
+
 @test
 def sixel_images(s):
     # 40 by 60 pixels: red above, blue below. Then text in its middle, and spaces over its last row.

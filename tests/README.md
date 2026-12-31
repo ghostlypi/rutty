@@ -28,4 +28,7 @@ worse. Delete that file after a change that is meant to cost something. The limi
 idle without the graphics libraries, 64 in a flood with them, 95 with 100,000 lines of history) and on
 idling (no frames, no processor time) are fixed.
 
+`tests/fonts` has the ASCII part of [Fira Code](https://github.com/tonsky/FiraCode) (`OFL.txt` is its license), for
+the tests of ligatures. It is not part of rutty.
+
 `tests/composing/run.sh` types Chinese, Korean and Japanese with a real input method, in a container.

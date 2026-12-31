@@ -68,7 +68,7 @@ cargo build --release
 ./target/release/rutty
 ```
 
-Not supported: X11 and ligatures.
+Not supported: X11.
 
 ## The parts
 

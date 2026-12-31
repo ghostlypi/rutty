@@ -278,8 +278,14 @@ fn main() {
     };
 
     // Fonts and the Vulkan driver load in parallel with window creation.
-    let (family, size) = (cfg.family.clone(), cfg.size);
-    let fonts = std::thread::spawn(move || Fonts::new(&family, size * 96.0 / 72.0));
+    let (family, size, ligatures) = (cfg.family.clone(), cfg.size, cfg.ligatures);
+    let fonts = std::thread::spawn(move || {
+        let mut fonts = Fonts::new(&family, size * 96.0 / 72.0)?;
+        if !ligatures {
+            fonts.no_ligatures();
+        }
+        Ok::<_, String>(fonts)
+    });
     let display = SendDisplay(event_loop.display_handle().unwrap().as_raw());
     let boot = std::thread::spawn(move || {
         let display = display;
@@ -481,6 +487,7 @@ impl App {
             let c = term.cursor();
             Compose { text: text.clone(), at: *at, row: c.line + term.offset(), col: c.col }
         });
+        w.screen.cursor = term.modes().contains(TermMode::SHOW_CURSOR).then(|| (term.cursor().line + term.offset(), term.cursor().col));
         let range = w.screen.update(&mut term, &self.cfg.palette, &mut w.fonts);
         let m = w.fonts.m;
         let color = |i: usize| term.color(i).unwrap_or(self.cfg.palette[i]);
