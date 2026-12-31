@@ -9,6 +9,7 @@ mod gpu;
 mod graphics;
 mod keys;
 mod screen;
+mod sixel;
 #[path = "../view/src/settings.rs"]
 mod settings;
 
@@ -394,7 +395,7 @@ impl App {
         // Start the shell before finishing GPU setup; both take a while.
         let px = window.inner_size();
         let size = grid_size(px, &fonts, self.cfg.padding);
-        let term_cfg = TermConfig { history: self.cfg.history, graphemes: self.cfg.graphemes };
+        let term_cfg = TermConfig { history: self.cfg.history, graphemes: self.cfg.graphemes, sixel: true };
         let term = Arc::new(FairMutex::new(Term::new(term_cfg, size, self.proxy.clone())));
         self.shell_started = self.opts.command.is_none().then(Instant::now);
         let (prog, args) = match self.opts.command.take().or(self.cfg.shell.take()) {
@@ -424,7 +425,12 @@ impl App {
         let child: Child = rutty_term::spawn(command, window_size(size, &fonts)).map_err(|e| e.to_string())?;
         let copy = || child.file.try_clone().map_err(|e| e.to_string());
         let (pty_file, file) = (copy()?, copy()?);
-        self.proxy.graphics.lock().unwrap().cell = (fonts.m.w as u32, fonts.m.h as u32);
+        {
+            let mut g = self.proxy.graphics.lock().unwrap();
+            g.cell = (fonts.m.w as u32, fonts.m.h as u32);
+            let [_, red, green, blue] = self.cfg.palette[257].to_be_bytes();
+            g.background = [red, green, blue];
+        }
         let tx = self.proxy.tx.clone();
         let reply = Box::new(move |s| drop(tx.send_event(Event::Term(TermEvent::Reply(s)))));
         let flow = self.flow.clone();
@@ -491,7 +497,11 @@ impl App {
             ..Default::default()
         };
         let mut g = self.proxy.graphics.lock().unwrap();
-        let draws = g.visible(&w.screen.tags, term.modes().contains(TermMode::ALT_SCREEN));
+        let alternate = term.modes().contains(TermMode::ALT_SCREEN);
+        if g.crowded() {
+            g.drop_unused(term.links());
+        }
+        let draws = g.visible(&w.screen.tags, &w.screen.text, alternate);
         w.pictures.uploads.extend(g.uploads(&draws));
         w.pictures.freed.append(&mut g.freed);
         drop(g);
@@ -1168,6 +1178,10 @@ impl ApplicationHandler<Event> for App {
             TermEvent::PixelSize => {
                 let [cols, lines, cw, ch] = window_size(w.size, &w.fonts).map(u32::from);
                 self.write(format!("\x1b[4;{};{}t", lines * ch, cols * cw).into_bytes());
+            }
+            TermEvent::ImageSize => {
+                let [cols, lines, cw, ch] = window_size(w.size, &w.fonts).map(u32::from);
+                self.write(format!("\x1b[?2;0;{};{}S", cols * cw, lines * ch).into_bytes());
             }
             TermEvent::Bell if !self.focused => w.window.request_user_attention(Some(winit::window::UserAttentionType::Informational)),
             // The rest of the output is still being read; Exit follows.

@@ -173,6 +173,8 @@ pub struct Screen {
     pub spans: Vec<Span>,
     /// Image rows anchored in each row.
     pub tags: Vec<Vec<Tag>>,
+    /// Columns with text, in rows that have such: Sixel images are only seen where there is none.
+    pub text: Vec<Vec<(u16, u16)>>,
     pub atlas: Atlas,
     line: Vec<Cell>,
     row: Vec<rutty_term::Cell>,
@@ -223,6 +225,7 @@ impl Screen {
             stale: vec![],
             spans: vec![],
             tags: vec![],
+            text: vec![],
             atlas: Atlas::new(cell),
             line: vec![],
             row: vec![],
@@ -247,6 +250,7 @@ impl Screen {
             self.cells = vec![Cell::default(); cols * rows];
             self.stale = vec![0xff; rows];
             self.tags = vec![vec![]; rows];
+            self.text = vec![vec![]; rows];
         }
         self.spans.clear();
         self.spans.resize(rows, CLEAN);
@@ -344,6 +348,15 @@ impl Screen {
             }
             if self.compose.as_ref().is_some_and(|c| c.row == r) {
                 self.overlay(&row, ctx.color(Color::Default, false, 256), ctx.color(Color::Default, false, 257), fonts);
+            }
+            self.text[r].clear();
+            if !self.tags[r].is_empty() {
+                for (c, _) in self.line.iter().enumerate().filter(|(_, l)| l.0[0] & 0xffff != 0) {
+                    match self.text[r].last_mut() {
+                        Some(t) if t.1 == c as u16 => t.1 += 1,
+                        _ => self.text[r].push((c as u16, c as u16 + 1)),
+                    }
+                }
             }
             let old = &mut self.cells[r * self.cols..][..self.cols];
             if let Some(first) = old.iter().zip(&self.line).position(|(a, b)| a != b) {

@@ -129,6 +129,10 @@ The Kitty graphics protocol, directly and through Zellij: PNG, RGB and RGBA, sen
 file or through shared memory. Images scroll with the text, and are only redrawn where
 something changed.
 
+Sixel images work too, for programs that know nothing better, also through Zellij. They are part of the
+text: what is written over one replaces it there. rutty keeps up to 128 MB of them, and forgets the
+oldest first.
+
 `rutty-view` shows pictures and plays video. It is a separate program, built along with rutty
 and on `PATH` inside it when it sits next to the `rutty` binary.
 
@@ -196,4 +200,4 @@ window then one row, and reports GPU busy time and FPS.
 
 ## Not supported
 
-X11, ligatures, Sixel, animated images, and images behind text (they are drawn on top).
+X11, ligatures, animated images, and images behind text (they are drawn on top).

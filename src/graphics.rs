@@ -1,4 +1,4 @@
-//! Kitty graphics protocol.
+//! Images: the Kitty graphics protocol, and Sixel.
 //!
 //! The terminal library drops these sequences, so `Filter` takes them out of the byte stream
 //! before it. What must happen at an exact point in the stream (synchronized updates delay
@@ -7,11 +7,14 @@
 //! On the normal screen every row of an image is anchored to a real cell through a private
 //! hyperlink. Scrolling, reflow and erasing then treat images like text. On the alternate
 //! screen images stay where they were put until deleted, which is what multiplexers expect.
+//!
+//! Sixel images are like text everywhere: whatever is written over them replaces them there.
 use crate::flow::Flow;
+use crate::sixel;
 use base64::Engine;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::sync::{Arc, Mutex};
@@ -23,6 +26,10 @@ const B64: GeneralPurpose = GeneralPurpose::new(
 const MAX_SIDE: u32 = 10_000;
 const MAX_BYTES: usize = 256 << 20; // one image, and one transmission
 const QUOTA: usize = 512 << 20; // all images
+/// All Sixel images. Programs never say when they are done with one.
+const SIXEL_QUOTA: usize = 128 << 20;
+/// Look for unused ones after this much.
+const FRESH: usize = 24 << 20;
 pub const TAG: &str = "rutty-image:";
 
 pub type Shared = Arc<Mutex<Graphics>>;
@@ -34,6 +41,7 @@ struct Image {
     h: u32,
     /// No id was given, so nobody can delete it, and nothing in it is see-through.
     replaceable: bool,
+    sixel: bool,
     /// Premultiplied RGBA until the GPU takes it.
     data: Option<Vec<u8>>,
 }
@@ -50,6 +58,10 @@ struct Placement {
     z: i32,
     /// Line and column on the alternate screen; None when anchored to cells.
     at: Option<(i32, i32)>,
+    /// Text hides it, as for Sixel.
+    under_text: bool,
+    /// It came on the alternate screen.
+    alternate: bool,
 }
 
 enum Op {
@@ -86,6 +98,9 @@ pub struct Graphics {
     serial: u64,
     secret: String,
     pub cell: (u32, u32),
+    pub background: [u8; 3],
+    /// Bytes of Sixel images since the last `drop_unused`.
+    fresh: usize,
     /// GPU textures no longer needed.
     pub freed: Vec<u64>,
 }
@@ -104,6 +119,8 @@ impl Graphics {
             serial: 1,
             secret: format!("{secret:016x}"),
             cell: (10, 20),
+            background: [0; 3],
+            fresh: 0,
             freed: vec![],
         }))
     }
@@ -132,7 +149,11 @@ impl Graphics {
             Some(Op::Place(_)) => self.awaiting = Some(n),
             Some(_) => match self.ops.remove(&n) {
                 Some(Op::Delete(c)) => self.delete(&c),
-                _ => self.placements.retain(|_, p| p.at.is_none()),
+                _ => {
+                    self.placements.retain(|_, p| p.at.is_none());
+                    let gone = self.placements.values().filter(|p| p.under_text && p.alternate).map(|p| p.image);
+                    gone.collect::<Vec<_>>().into_iter().for_each(|i| self.drop_image(i));
+                }
             },
             None => {}
         }
@@ -225,12 +246,56 @@ impl Graphics {
             self.drop_image(old);
         }
         let key = self.next();
-        self.images.insert(id, Image { key, number, w, h, replaceable, data: Some(data) });
+        self.images.insert(id, Image { key, number, w, h, replaceable, sixel: false, data: Some(data) });
         self.order.push_back(id);
     }
 
-    /// Everything visible, bottom to top. `tags` lists the anchors per screen row.
-    pub fn visible(&self, tags: &[Vec<Tag>], alternate: bool) -> Vec<Draw> {
+    /// So much came since the last look that it is time to `drop_unused`.
+    pub fn crowded(&self) -> bool {
+        self.fresh > FRESH
+    }
+
+    /// Forgets the Sixel images that are in the text no more, or a video would fill the memory.
+    /// `links` are those in the text. The newest there tells how far the terminal has come.
+    pub fn drop_unused<'a>(&mut self, links: impl Iterator<Item = &'a str>) {
+        self.fresh = 0;
+        let used: HashSet<u64> = links.filter_map(parse_tag).map(|t| t.0).collect();
+        let newest = used.iter().max().copied().unwrap_or(0);
+        let unused = self.placements.iter().filter(|(uid, p)| p.under_text && **uid < newest && !used.contains(uid));
+        unused.map(|(_, p)| p.image).collect::<Vec<_>>().into_iter().for_each(|i| self.drop_image(i));
+        // SAFETY: always is. Without it the memory stays ours, since large pieces were in use before.
+        unsafe { libc::malloc_trim(0) };
+    }
+
+    /// Puts a Sixel image at the cursor, which ends up in the same column on its last row.
+    fn sixel(&mut self, image: sixel::Image, alternate: bool, out: &mut Vec<u8>) {
+        let (w, h) = (image.w, image.h);
+        let size = |i: &Image| i.w as usize * i.h as usize * 4;
+        self.fresh += image.data.len();
+        let mut total = image.data.len() + self.images.values().filter(|i| i.sixel).map(size).sum::<usize>();
+        while total > SIXEL_QUOTA {
+            let Some(old) = self.order.iter().copied().find(|o| self.images.get(o).is_some_and(|i| i.sixel)) else { break };
+            total -= self.images.get(&old).map_or(0, size);
+            self.drop_image(old);
+        }
+        let id = self.free_id();
+        self.store(id, 0, false, (w, h, image.data), out);
+        if let Some(i) = self.images.get_mut(&id) {
+            i.sixel = true;
+        }
+        let (cols, rows) = (w.div_ceil(self.cell.0), image.shown.div_ceil(self.cell.1));
+        let uid = self.next();
+        let p = Placement { image: id, id: 0, src: [0, 0, w, h], size: [w, image.shown], offset: [0; 2], rows, z: 0, at: None, under_text: true, alternate };
+        self.placements.insert(uid, p);
+        for r in 0..rows {
+            let down = if r > 0 { "\x1bD" } else { "" };
+            out.extend_from_slice(format!("{down}\x1b[{cols}X\x1b]8;;{TAG}{uid}:{r}\x1b\\ \x1b]8;;\x1b\\\x08").as_bytes());
+        }
+    }
+
+    /// Everything visible, bottom to top. `tags` lists the anchors per screen row, `text` where
+    /// text hides Sixel images.
+    pub fn visible(&self, tags: &[Vec<Tag>], text: &[Vec<(u16, u16)>], alternate: bool) -> Vec<Draw> {
         if self.placements.is_empty() {
             return vec![];
         }
@@ -248,6 +313,44 @@ impl Graphics {
             }
             let v = |y: f32| (p.src[1] as f32 + (y - top) / p.size[1] as f32 * p.src[3] as f32) / i.h as f32;
             let u = |x: u32| x as f32 / i.w as f32;
+            if p.under_text {
+                // Row by row, joining those that show the same columns.
+                let end = col + p.size[0].div_ceil(self.cell.0) as i32;
+                let free = |r: u32| {
+                    let (mut at, mut free) = (col, vec![]);
+                    for &(a, b) in text.get((line + r as i32) as usize).into_iter().flatten() {
+                        let (a, b) = ((a as i32).min(end), b as i32);
+                        if a > at {
+                            free.push((at, a));
+                        }
+                        at = at.max(b);
+                    }
+                    if at < end {
+                        free.push((at, end));
+                    }
+                    free
+                };
+                let mut r = 0;
+                while r < to - from {
+                    let (cols, first) = (free(r), r);
+                    r += 1;
+                    while r < to - from && free(r) == cols {
+                        r += 1;
+                    }
+                    let (a, b) = ((from + first) as f32 * ch, bottom.min((from + r) as f32 * ch));
+                    for (left, right) in cols {
+                        let x0 = (left - col) as f32 * cw;
+                        let x1 = ((right - col) as f32 * cw).min(p.size[0] as f32);
+                        out.push((uid, Draw {
+                            key: i.key,
+                            dst: [col as f32 * cw + x0, (line + first as i32) as f32 * ch, x1 - x0, b - a],
+                            src: [x0 / p.size[0] as f32, v(a), x1 / p.size[0] as f32, v(b)],
+                            z: p.z,
+                        }));
+                    }
+                }
+                return;
+            }
             let y = line as f32 * ch + y0 - from as f32 * ch;
             out.push((uid, Draw {
                 key: i.key,
@@ -456,6 +559,7 @@ pub struct Filter<R> {
     held: Vec<u8>,
     /// Contents of the graphics command being received.
     apc: Option<Vec<u8>>,
+    sixel: Option<sixel::Decoder>,
     /// A chunked transmission in progress.
     partial: Option<(Command, Vec<u8>)>,
     alternate: bool,
@@ -463,7 +567,7 @@ pub struct Filter<R> {
 }
 
 /// Sequences worth stopping for. Everything else passes through untouched.
-const WATCHED: [&[u8]; 6] = [b"\x1b_", b"\x1b[2J", b"\x1b[16t", b"\x1b[?1049h", b"\x1b[?1049l", b"\x1bc"];
+const WATCHED: [&[u8]; 7] = [b"\x1b_", b"\x1b[2J", b"\x1b[16t", b"\x1b[?1049h", b"\x1b[?1049l", b"\x1bc", b"\x1bP"];
 const ROOM: usize = 256 << 10;
 
 impl<R: Read> Read for Filter<R> {
@@ -486,7 +590,7 @@ impl<R: Read> Read for Filter<R> {
                 if n == 0 {
                     return Ok(0);
                 }
-                if self.apc.is_none() && self.held.is_empty() && !interesting(&buf[..n]) {
+                if self.apc.is_none() && self.sixel.is_none() && self.held.is_empty() && !interesting(&buf[..n]) {
                     return Ok(n);
                 }
                 let mut input = std::mem::take(&mut self.held);
@@ -528,7 +632,7 @@ fn watched(b: &[u8]) -> Option<Option<usize>> {
 
 impl<R: Read> Filter<R> {
     pub fn new(pty: R, flow: Arc<Flow>, shared: Shared, reply: Box<dyn Fn(String) + Send>) -> Self {
-        Filter { pty, flow, room: 0, shared, reply, held: vec![], apc: None, partial: None, alternate: false, ready: vec![] }
+        Filter { pty, flow, room: 0, shared, reply, held: vec![], apc: None, sixel: None, partial: None, alternate: false, ready: vec![] }
     }
 
     fn process(&mut self, mut b: &[u8], out: &mut Vec<u8>) {
@@ -562,6 +666,25 @@ impl<R: Read> Filter<R> {
                 }
                 continue;
             }
+            if let Some(s) = &mut self.sixel {
+                let Some(i) = memchr::memchr3(0x1b, 0x18, 0x1a, b) else { return s.push(b) };
+                s.push(&b[..i]);
+                b = &b[i..];
+                if b == b"\x1b" {
+                    self.held = b.to_vec();
+                    return;
+                }
+                let s = self.sixel.take();
+                if let Some(rest) = b.strip_prefix(b"\x1b\\") {
+                    b = rest;
+                    if let Some(image) = s.and_then(|s| s.finish()) {
+                        self.shared.lock().unwrap().sixel(image, self.alternate, out);
+                    }
+                } else if b[0] != 0x1b {
+                    b = &b[1..]; // canceled
+                }
+                continue;
+            }
             let Some(i) = memchr::memchr(0x1b, b) else { return out.extend_from_slice(b) };
             out.extend_from_slice(&b[..i]);
             b = &b[i..];
@@ -577,6 +700,21 @@ impl<R: Read> Filter<R> {
             let len = WATCHED[which].len();
             if which == 0 {
                 self.apc = Some(vec![]);
+            } else if which == 6 {
+                // Sixel is numbers and a q. Other such strings are questions for the terminal.
+                let n = b[2..].iter().take_while(|c| c.is_ascii_digit() || **c == b';').count();
+                match b.get(2 + n) {
+                    None if n < 64 => {
+                        self.held = b.to_vec();
+                        return;
+                    }
+                    Some(b'q') => {
+                        self.sixel = Some(sixel::Decoder::new(&b[2..2 + n], self.shared.lock().unwrap().background));
+                        b = &b[3 + n..];
+                        continue;
+                    }
+                    _ => out.extend_from_slice(&b[..len]),
+                }
             } else if which == 2 {
                 let (w, h) = self.shared.lock().unwrap().cell;
                 (self.reply)(format!("\x1b[6;{h};{w}t"));
@@ -690,7 +828,7 @@ fn place(g: &mut Graphics, c: &Command, alternate: bool, out: &mut Vec<u8>) -> R
     };
     let rows = if c.cells[1] > 0 { c.cells[1] } else { (offset[1] + size[1]).div_ceil(ch) };
     let cols = if c.cells[0] > 0 { c.cells[0] } else { (offset[0] + size[0]).div_ceil(cw) };
-    let p = Placement { image: c.id, id: c.placement, src: [x, y, w, h], size, offset, rows, z: c.z, at: None };
+    let p = Placement { image: c.id, id: c.placement, src: [x, y, w, h], size, offset, rows, z: c.z, at: None, under_text: false, alternate };
     if alternate {
         g.queue(Op::Place(p), out);
         if !c.still {
@@ -776,7 +914,7 @@ mod tests {
         let flow = Flow::new();
         flow.log.store(true, std::sync::atomic::Ordering::Release);
         let mut f = Filter::new(Pieces(text.into_bytes(), 4096), flow.clone(), Graphics::new(), Box::new(|_| {}));
-        let mut term = Term::new(Config { history: HISTORY, graphemes: true }, Size { cols: 40, lines: 10 }, ());
+        let mut term = Term::new(Config { history: HISTORY, graphemes: true, sixel: true }, Size { cols: 40, lines: 10 }, ());
         let mut parser = Parser::new();
         let mut buf = vec![0; 1 << 20];
         let mut feed = |term: &mut Term<()>, reads: usize| {
@@ -834,7 +972,7 @@ mod tests {
         assert!(out.ends_with("\x1b[2C"));
         let uid = parse_tag(out.split("8;;").nth(1).unwrap().split('\x1b').next().unwrap()).unwrap().0;
         // Scrolled so that only the last two image rows remain, at the top of the screen.
-        let d = g.lock().unwrap().visible(&[vec![(4, uid, 1)], vec![(4, uid, 2)], vec![]], false);
+        let d = g.lock().unwrap().visible(&[vec![(4, uid, 1)], vec![(4, uid, 2)], vec![]], &[], false);
         assert_eq!(d.len(), 1);
         assert_eq!((d[0].dst, d[0].src), ([40.0, 0.0, 15.0, 30.0], [0.0, 0.4, 1.0, 1.0]));
     }
@@ -861,7 +999,7 @@ mod tests {
             let mut term = Term::new(Default::default(), Size { cols: 20, lines: 10 }, L(g.clone()));
             let mut parser = Parser::new();
             parser.advance(&mut term, &out);
-            let d = g.lock().unwrap().visible(&[], true);
+            let d = g.lock().unwrap().visible(&[], &[], true);
             d
         };
         assert_eq!(show("\x1b[1;1Htext").iter().map(|d| d.dst).collect::<Vec<_>>(), [[80.0, 80.0, 1.0, 1.0]]);
@@ -875,5 +1013,38 @@ mod tests {
         }
         // Same placement id moves it.
         assert_eq!(show("\x1b[2;1H\x1b_Ga=p,i=1,p=3,C=1,q=2\x1b\\").iter().map(|d| d.dst[1]).collect::<Vec<_>>(), [20.0]);
+    }
+
+    #[test]
+    fn sixel_images_are_like_text() {
+        for step in [1, 3, 7, 4096] {
+            // 25 by 24 pixels, in cells of 10 by 20; and questions that only look similar.
+            let input = b"a\x1bP$qm\x1b\\\x1bP+q544e\x1b\\b\x1bP0;1;0q\"1;1;25;24#1!25~\x1b\\c\x1bPq~~\x18d\x1bPq~\x1b[1me";
+            let (out, replies, g) = run(input, step);
+            let mut out = String::from_utf8(out).unwrap();
+            let uid = out.split(TAG).nth(1).unwrap().split(':').next().unwrap().to_owned();
+            out = out.replace(&format!(":{uid}:"), ":N:").replace('\x1b', "^");
+            assert_eq!(out, "a^P$qm^\\^P+q544e^\\b^[3X^]8;;rutty-image:N:0^\\ ^]8;;^\\\x08^D^[3X^]8;;rutty-image:N:1^\\ ^]8;;^\\\x08cd^[1me");
+            assert!(replies.is_empty());
+            let uid = uid.parse().unwrap();
+            let g = g.lock().unwrap();
+            let see = |text: &[Vec<(u16, u16)>]| g.visible(&[vec![(4, uid, 0)], vec![(4, uid, 1)]], text, false).iter().map(|d| d.dst).collect::<Vec<_>>();
+            assert_eq!(see(&[vec![(0, 4)], vec![(7, 9)]]), [[40.0, 0.0, 25.0, 24.0]], "text beside it is no matter");
+            assert_eq!(see(&[vec![(5, 6)], vec![]]), [[40.0, 0.0, 10.0, 20.0], [60.0, 0.0, 5.0, 20.0], [40.0, 20.0, 25.0, 4.0]]);
+            assert_eq!(see(&[vec![(0, 40)], vec![(6, 9)]]), [[40.0, 20.0, 20.0, 4.0]]);
+        }
+    }
+
+    #[test]
+    fn a_sixel_video_does_not_pile_up() {
+        let (_, _, g) = run("\x1b[?1049h\x1b[H\x1bPq\"1;1;9;9~\x1b\\".repeat(50).as_bytes(), 4096);
+        let mut g = g.lock().unwrap();
+        let mut all: Vec<u64> = g.placements.keys().copied().collect();
+        all.sort();
+        assert_eq!(all.len(), 50);
+        g.drop_unused([].into_iter());
+        assert_eq!(g.images.len(), 50, "the terminal may not have come to any of them");
+        g.drop_unused([&*format!("{TAG}{}:0", all[20]), "https://a.b"].into_iter());
+        assert_eq!((g.images.len(), g.placements.len(), g.freed.len()), (30, 30, 20));
     }
 }

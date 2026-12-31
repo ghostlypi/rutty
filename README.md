@@ -68,7 +68,7 @@ cargo build --release
 ./target/release/rutty
 ```
 
-Not supported: X11, ligatures and Sixel images.
+Not supported: X11 and ligatures.
 
 ## The parts
 

@@ -286,6 +286,43 @@ def pictures_scroll_with_text(s):
 FLOOD = "import sys,time\nn=0; f=open(%r,'w')\nwhile 1:\n    sys.stdout.write(''.join(f'line {i}\\n' for i in range(n,n+200))); n+=200; f.seek(0); f.write(f'{n} '); f.flush()"
 
 
+@test
+def sixel_images(s):
+    # 40 by 60 pixels: red above, blue below. Then text in its middle, and spaces over its last row.
+    six = "\x1bP0;1q\"1;1;40;60#1;2;80;0;0#2;2;0;0;80" + "#1!40~-" * 5 + "#2!40~-" * 4 + "#2!40~\x1b\\"
+    p = s.picture("-e", "sh", "-c", f"cat {s.write('t', chr(27) + '[?25l' + six)}; sleep 60", config="[font]\nsize = 12")
+    same([p.at(0, 0), p.at(39, 29), p.at(0, 30), p.at(39, 59)], [(204, 0, 0)] * 2 + [(0, 0, 204)] * 2, "the picture")
+    same(p.at(40, 10), p.at(200, 10), "beside it")
+    w, h = p.cw, p.ch
+    p = s.picture("-e", "sh", "-c", f"cat {s.write('t', chr(27) + '[?25l' + six + chr(27) + '[1;2HX' + chr(27) + '[2;1H      ')}; sleep 60", config="[font]\nsize = 12")
+    same([p.at(w // 2, 2), p.at(2 * w + 2, 2)], [(204, 0, 0)] * 2, "on both sides of the X")
+    assert any(p.at(x, y) == (216, 216, 216) for x in range(w, 2 * w) for y in range(h)), "the X is in front"
+    assert not any(p.at(x, y)[0] == 204 for x in range(w, 2 * w) for y in range(h)), "and nothing red is with it"
+    same([p.at(w // 2, h + 2), p.at(20, 2 * h - 2)], [(24, 24, 24)] * 2, "erased by spaces")
+    same(p.at(5, 2 * h + 2), (0, 0, 204), "and what is below stays")
+
+
+@test
+def a_sixel_video_is_drawn(s):
+    # Faster than any screen. Each frame is a lot to decode and almost nothing in text.
+    code = """
+import sys, time
+o = sys.stdout.buffer
+frames = [b'\\x1b[H\\x1bP0;1q"1;1;600;300#1;2;%d;50;20' % (i * 9) + (b"#1" + b"~}" * 300 + b"-") * 50 + b"\\x1b\\\\" for i in range(10)]
+end = time.time() + 3
+while time.time() < end:
+    for f in frames: o.write(f)
+"""
+    p = s.rutty("--stats", *python(code))
+    p.wait(15)
+    drawn = number_after(open(s.path("rutty.log")).read(), "rutty: ", " frames")
+    assert drawn > 60, f"only {drawn} frames in 3 seconds"
+
+
+def number_after(text, before, after):
+    return int(re.search(re.escape(before) + r"(\d+)" + re.escape(after), text)[1])
+
+
 def lines(path):
     return int(read(path).split()[0])
 
