@@ -1579,7 +1579,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rutty"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "ash",
  "ash-window",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "rutty-term"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "libc",
