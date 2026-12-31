@@ -1,0 +1,70 @@
+# The packages for every kind of processor. A tag such as v0.1.7 makes a release of them; started by
+# hand it only builds, to see whether it would work.
+# REPOS_TOKEN: as in ci.yml, and it must be able to read the repository zellij too.
+name: Packages
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+env:
+  JITHUB_URL: http://host.containers.internal:8093
+  LANG: C.UTF-8
+  DEBIAN_FRONTEND: noninteractive
+jobs:
+  start:
+    runs-on: docker
+    container:
+      image: docker.io/library/ubuntu:22.04
+    timeout-minutes: 15
+    steps:
+      - &get
+        name: Check out rutty and its parts
+        env:
+          TOKEN: ${{ secrets.REPOS_TOKEN }}
+        run: |
+          apt-get -qq update
+          apt-get -qq install --no-install-recommends git ca-certificates python3 > /dev/null
+          auth=$(printf '%s' "${GITHUB_REPOSITORY%%/*}:$TOKEN" | base64 -w0)
+          git config --global "http.$JITHUB_URL/.extraHeader" "Authorization: Basic $auth"
+          git clone --quiet "$JITHUB_URL/$GITHUB_REPOSITORY.git" src
+          git -C src fetch --quiet origin "$GITHUB_SHA"
+          git -C src checkout --quiet "$GITHUB_SHA"
+          git -C src submodule update --quiet --init --depth 1
+          git config --global --unset-all "http.$JITHUB_URL/.extraHeader"
+      - name: Make a draft
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TOKEN: ${{ github.token }}
+        run: src/packaging/release.py start
+  build:
+    needs: start
+    runs-on: docker
+    container:
+      image: docker.io/library/ubuntu:22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64, riscv64]
+    steps:
+      - *get
+      - name: Build
+        run: src/packaging/build.sh ${{ matrix.arch }}
+      - name: Add to the draft
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TOKEN: ${{ github.token }}
+        run: src/packaging/release.py upload ${{ matrix.arch }}
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: docker
+    container:
+      image: docker.io/library/ubuntu:22.04
+    timeout-minutes: 15
+    steps:
+      - *get
+      - name: Publish
+        env:
+          TOKEN: ${{ github.token }}
+        run: src/packaging/release.py publish

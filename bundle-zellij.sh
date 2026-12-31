@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds the Zellij that rutty bundles, from the submodule zellij/, into bundle/.
+# Builds the Zellij that rutty bundles, from the submodule zellij/, into bundle/, for running rutty
+# from the source tree. The packages build their own, see packaging/build.sh.
 # Can be dropped, along with bundle/ and zellij/, once a Zellij release has what we added.
 set -eu
 cd "$(dirname "$0")"

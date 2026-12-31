@@ -45,14 +45,19 @@ Bringing two great open source projects together with a couple of adaptations th
 
 You need Linux with Wayland and a graphics driver with Vulkan 1.3. Playing video also needs `ffmpeg`.
 
-On Fedora, build the package and install it. rutty comes in four repositories, and this one fetches the others:
+Packages are on the [releases page](https://jit.ghostlypi.com/ghostlypi/rutty/releases), for `amd64` (`x86_64`), `arm64` (`aarch64`) and `riscv64`:
+
+| For | Install |
+| --- | --- |
+| Fedora | `sudo dnf install ./rutty-<version>-1.<processor>.rpm` |
+| Debian 12, Ubuntu 22.04 and later | `sudo apt install ./rutty_<version>-1_<processor>.deb` |
+| Other Linux with glibc 2.35 or later | unpack the `.tar.gz` anywhere and start `bin/rutty` |
+
+To build them yourself you need `podman`. rutty comes in four repositories, and this one fetches the others:
 
 ```sh
 git submodule update --init   # the emulator, the viewer and Zellij
-sudo dnf install cargo rpm-build desktop-file-utils perl-core
-./bundle-zellij.sh   # builds the bundled Zellij; takes a while, only needed once
-./package-rpm.sh
-sudo dnf install ./dist/rutty-*.rpm
+./package.sh amd64            # or arm64, riscv64, or nothing for all three; into dist/
 ```
 
 Anywhere else, or just to try it:

@@ -16,13 +16,17 @@ A small, fast terminal for Wayland, written in Rust on raw Vulkan 1.3.
 - **Only one GPU driver is loaded**, in parallel with fonts and the shell. A sleeping
   discrete GPU is left asleep.
 
-Terminal emulation comes from `alacritty_terminal`.
+Terminal emulation is our own, in `term/`.
 
 ## Installing
 
-    ./package-rpm.sh                        # builds dist/rutty-<version>.rpm (Fedora)
-    sudo dnf install ./dist/rutty-0.1.3-1.fc45.x86_64.rpm
+    ./package.sh amd64                      # builds the .rpm, .deb and .tar.gz into dist/
+    sudo dnf install ./dist/rutty-<version>-1.x86_64.rpm
     sudo dnf remove rutty
+
+`./package.sh` alone builds for `arm64` and `riscv64` as well. It needs `podman`, and runs
+`packaging/build.sh` in a system old enough for the result to run on others. On JitHub, pushing the tag
+`v<version>` builds all of it and makes a release (`.forgejo/workflows/release.yml`).
 
 The package has rutty, rutty-view, the bundled Zellij (in `/usr/lib/rutty`, so it does not
 replace your own), the launcher entry and the icon. Raise `version` in `Cargo.toml` for a new one;
