@@ -34,8 +34,9 @@ impl Fontconfig {
         }
     }
 
-    /// Best match for a family; with `ch`, prefers fonts that contain it.
-    pub fn find(&self, family: &str, bold: bool, italic: bool, ch: Option<char>, color: bool) -> Option<Match> {
+    /// Best match for a family; with `ch`, prefers fonts that contain it, and with `color`,
+    /// those that have or lack colors.
+    pub fn find(&self, family: &str, bold: bool, italic: bool, ch: Option<char>, color: Option<bool>) -> Option<Match> {
         unsafe {
             macro_rules! f {
                 ($name:literal, fn($($a:ty),*) $(-> $r:ty)?) => {
@@ -48,8 +49,8 @@ impl Fontconfig {
             f!("FcPatternAddString", fn(P, *const c_char, *const c_char) -> c_int)(pat, c"family".as_ptr(), family.as_ptr());
             add_int(pat, c"weight".as_ptr(), if bold { 200 } else { 80 });
             add_int(pat, c"slant".as_ptr(), if italic { 100 } else { 0 });
-            if color {
-                f!("FcPatternAddBool", fn(P, *const c_char, c_int) -> c_int)(pat, c"color".as_ptr(), 1);
+            if let Some(color) = color {
+                f!("FcPatternAddBool", fn(P, *const c_char, c_int) -> c_int)(pat, c"color".as_ptr(), color as c_int);
             }
             if let Some(ch) = ch {
                 let set = f!("FcCharSetCreate", fn() -> P)();

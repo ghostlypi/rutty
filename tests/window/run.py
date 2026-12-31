@@ -111,6 +111,16 @@ def vulkan_is_used_correctly(s):
     assert "Validation" not in log and "VUID" not in log, log[:1500]
 
 
+@test
+def joined_emoji_are_one_picture(s):
+    text = "\x1b[?25l👨\u200d👩\u200d👧|\r\n👨|\r\n🇮🇳|\r\n1\ufe0f\u20e3|\r\n\x1b[?2027l👨\u200d👩\u200d👧|"
+    p = s.picture("-e", "sh", "-c", f"cat {s.write('t', text)}; sleep 60")
+    bar = p.pixels(0, 2)
+    same([p.pixels(l, 2) == bar for l in range(1, 4)], [True] * 3, "each takes two cells, with the bar after it")
+    same(p.pixels(4, 6), bar, "and six when a program turns joining off")
+    assert not p.blank(0, 0, 2) and p.pixels(0, 0, 2) != p.pixels(1, 0, 2), "a family is not a man"
+
+
 # Scrolling and history.
 
 

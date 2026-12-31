@@ -94,6 +94,16 @@ in the `output.mode` that was configured when the session was started. This need
 that ships with rutty, in the session as well as in the window. It also
 follows the window's `fps`, up to 1000. With several windows on one session, the fastest counts.
 
+## Emoji and accents
+
+What belongs together is one character: families, flags, skin tones, keycaps, and the syllables of
+scripts such as Devanagari. Programs that count them differently, bash among them, can misplace the cursor while
+you edit a line with such a character in it. This turns it off:
+
+    "terminal": { "grapheme_clusters": false }
+
+Programs can switch it themselves (mode 2027), as Zellij does.
+
 ## Images
 
 The Kitty graphics protocol, directly and through Zellij: PNG, RGB and RGBA, sent inline, by

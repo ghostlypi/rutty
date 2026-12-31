@@ -7,6 +7,8 @@ use skrifa::raw::types::BoundingBox;
 use skrifa::{GlyphId, MetadataProvider};
 use std::sync::Arc;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::shape::ShapeContext;
+use swash::text::Codepoint;
 use swash::zeno::{Angle, Format, Transform};
 use tiny_skia as sk;
 
@@ -56,11 +58,12 @@ pub struct Fonts {
     faces: [Face; 4], // regular, bold, italic, bold italic
     fallback: Vec<Face>,
     ctx: ScaleContext,
+    shaper: ShapeContext,
     ppem: f32,
     pub m: Metrics,
 }
 
-fn load(fc: &Fontconfig, known: &[&Face], family: &str, bold: bool, italic: bool, ch: Option<char>, color: bool) -> Option<Face> {
+fn load(fc: &Fontconfig, known: &[&Face], family: &str, bold: bool, italic: bool, ch: Option<char>, color: Option<bool>) -> Option<Face> {
     let m = fc.find(family, bold, italic, ch, color)?;
     let old = known.iter().find(|f| *f.path == *m.path);
     let data = match old {
@@ -85,11 +88,11 @@ fn load(fc: &Fontconfig, known: &[&Face], family: &str, bold: bool, italic: bool
 impl Fonts {
     pub fn new(family: &str, ppem: f32) -> Result<Self, String> {
         let fc = Fontconfig::new()?;
-        let regular = load(&fc, &[], family, false, false, None, false).ok_or("no usable font found")?;
+        let regular = load(&fc, &[], family, false, false, None, None).ok_or("no usable font found")?;
         let mut faces = vec![regular.clone()];
         for (b, i) in [(true, false), (false, true), (true, true)] {
             let known: Vec<&Face> = faces.iter().collect();
-            let f = load(&fc, &known, family, b, i, None, false);
+            let f = load(&fc, &known, family, b, i, None, None);
             faces.push(f.unwrap_or_else(|| regular.clone()));
         }
         let mut s = Self {
@@ -97,7 +100,7 @@ impl Fonts {
             family: family.into(),
             faces: faces.try_into().ok().unwrap(),
             fallback: vec![],
-            ctx: ScaleContext::new(),
+            ctx: ScaleContext::new(), shaper: ShapeContext::new(),
             ppem,
             m: Metrics { w: 1, h: 1, baseline: 0, line_y: 0, line_h: 1, strike_y: 0 },
         };
@@ -126,37 +129,55 @@ impl Fonts {
         if let Some(px) = boxdraw::draw(c, w, h, self.m.line_h as usize) {
             return Tile::Mask(px);
         }
-        let emoji = marks.contains(&'\u{fe0f}') || (cells == 2 && is_emoji(c) && !marks.contains(&'\u{fe0e}'));
-        let Some(face) = self.face_for(c, style, emoji) else { return Tile::Blank };
+        let color = match marks.first() {
+            Some('\u{fe0e}') => Some(false),
+            _ if marks.contains(&'\u{fe0f}') || cells == 2 && is_emoji(c) => Some(true),
+            _ => None,
+        };
+        let Some(face) = self.face_for(c, style, color) else { return Tile::Blank };
+        let mut buf = vec![0u8; w * h];
+        if !marks.is_empty() && let Some((glyphs, advance)) = self.shape(&face, c, marks) {
+            // An emoji sequence that the font does not know comes back in pieces: show the first.
+            if let Some(px) = colr(&face, glyphs[0].0, w, h) {
+                return Tile::Color(px);
+            }
+            for (gid, x, y) in glyphs {
+                if let Some(color) = self.blit(&face, gid, (x, y, advance), w, h, &mut buf) {
+                    return Tile::Color(color);
+                }
+            }
+            return if buf.iter().all(|&v| v == 0) { Tile::Blank } else { Tile::Mask(buf) };
+        }
         let gid = face.gid(c);
         if let Some(px) = colr(&face, gid, w, h) {
             return Tile::Color(px);
         }
-        let mut buf = vec![0u8; w * h];
-        if let Some(color) = self.blit(&face, gid, w, h, &mut buf) {
+        let advance = self.advance(&face, gid);
+        if let Some(color) = self.blit(&face, gid, (0.0, 0.0, advance), w, h, &mut buf) {
             return Tile::Color(color);
         }
         for &mark in marks.iter().filter(|m| !matches!(**m, '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}')) {
-            if let Some(face) = self.face_for(mark, style, false) {
+            if let Some(face) = self.face_for(mark, style, None) {
                 let gid = face.gid(mark);
-                self.blit(&face, gid, w, h, &mut buf);
+                let advance = self.advance(&face, gid);
+                self.blit(&face, gid, (0.0, 0.0, advance), w, h, &mut buf);
             }
         }
         if buf.iter().all(|&v| v == 0) { Tile::Blank } else { Tile::Mask(buf) }
     }
 
-    fn face_for(&mut self, c: char, style: usize, emoji: bool) -> Option<Face> {
-        if !emoji && self.faces[style].gid(c) != 0 {
+    fn face_for(&mut self, c: char, style: usize, color: Option<bool>) -> Option<Face> {
+        if color != Some(true) && self.faces[style].gid(c) != 0 {
             return Some(self.faces[style].clone());
         }
         let is_color = |f: &Face| skrifa::FontRef::from_index(&f.data, f.index)
             .is_ok_and(|r| r.colr().is_ok() || r.cbdt().is_ok() || r.sbix().is_ok());
-        if let Some(f) = self.fallback.iter().find(|f| f.gid(c) != 0 && (!emoji || is_color(f))) {
+        if let Some(f) = self.fallback.iter().find(|f| f.gid(c) != 0 && color.is_none_or(|c| is_color(f) == c)) {
             return Some(f.clone());
         }
         let known: Vec<&Face> = self.fallback.iter().chain(&self.faces).collect();
-        let family = if emoji { "emoji" } else { &self.family };
-        let f = load(&self.fc, &known, family, style & 1 != 0, style & 2 != 0, Some(c), emoji)?;
+        let family = if color == Some(true) { "emoji" } else { &self.family };
+        let f = load(&self.fc, &known, family, style & 1 != 0, style & 2 != 0, Some(c), color)?;
         if f.gid(c) == 0 {
             // Nothing has it: show the primary font's missing-glyph box.
             return Some(self.faces[style].clone());
@@ -165,12 +186,35 @@ impl Fonts {
         Some(f)
     }
 
-    /// Draw an outline into `buf`, or return pixels if the glyph is a colour bitmap.
-    fn blit(&mut self, face: &Face, gid: u16, w: usize, h: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
+    fn advance(&self, face: &Face, gid: u16) -> f32 {
+        face.swash().glyph_metrics(&[]).scale(self.ppem).advance_width(gid)
+    }
+
+    /// The glyphs for `c` with its marks and where they go, as the font wants it, and their width
+    /// together. None if the font lacks one of them.
+    fn shape(&mut self, face: &Face, c: char, marks: &[char]) -> Option<(Vec<(u16, f32, f32)>, f32)> {
+        let vars = face.variations.iter().map(|(k, v)| (k.as_str(), *v));
+        let mut s = self.shaper.builder(face.swash()).script(c.script()).size(self.ppem).variations(vars).build();
+        // Only some fonts know the selectors; in the way of a ligature they break it in the others.
+        let skip = |m: char| matches!(m, '\u{fe00}'..='\u{fe0f}') && face.gid(m) == 0;
+        s.add_str(&String::from_iter([c].into_iter().chain(marks.iter().copied().filter(|m| !skip(*m)))));
+        let (mut glyphs, mut x, mut whole) = (vec![], 0.0, true);
+        s.shape_with(|part| {
+            for g in part.glyphs {
+                whole &= g.id != 0;
+                glyphs.push((g.id, x + g.x, g.y));
+                x += g.advance;
+            }
+        });
+        (whole && !glyphs.is_empty()).then_some((glyphs, x))
+    }
+
+    /// Draw an outline into `buf`, or return pixels if the glyph is a colour bitmap. `x` and `y` are
+    /// its place in a text of width `adv`.
+    fn blit(&mut self, face: &Face, gid: u16, (x, y, adv): (f32, f32, f32), w: usize, h: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
         let font = face.swash();
         let own = self.faces.iter().any(|f| f.path == face.path);
         // Fallback glyphs come from fonts with other proportions: shrink them to fit.
-        let adv = font.glyph_metrics(&[]).scale(self.ppem).advance_width(gid);
         let fit = if own || adv <= w as f32 * 1.05 { 1.0 } else { w as f32 / adv };
         let vars = face.variations.iter().map(|(k, v)| (k.as_str(), *v));
         let mut scaler = self.ctx.builder(font).size(self.ppem * fit).hint(true).variations(vars).build();
@@ -199,7 +243,8 @@ impl Fonts {
             return Some(dst.take());
         }
         let center = if own { 0 } else { ((w as f32 - adv * fit) / 2.0).max(0.0) as i32 };
-        let (x0, y0) = (img.placement.left + center, self.m.baseline - img.placement.top);
+        let (dx, dy) = ((x * fit).round() as i32, (y * fit).round() as i32);
+        let (x0, y0) = (img.placement.left + center + dx, self.m.baseline - img.placement.top - dy);
         for y in 0..ih {
             let ty = y0 + y as i32;
             if ty < 0 || ty >= h as i32 {
@@ -431,5 +476,21 @@ mod tests {
         let Tile::Color(p) = f.render('🦀', &[], 0, 2) else { panic!("emoji should be coloured") };
         let red = p.chunks(4).filter(|p| p[3] > 200 && p[0] > p[2]).count();
         assert!(red > 50, "crab should be mostly red/orange, got {red} px");
+    }
+
+    #[test]
+    fn sequences_are_one_picture() {
+        let mut f = Fonts::new("monospace", 20.0).unwrap();
+        let mut color = |s: &str| {
+            let c: Vec<char> = s.chars().collect();
+            match f.render(c[0], &c[1..], 0, 2) {
+                Tile::Color(p) => p,
+                _ => panic!("{s} should be coloured"),
+            }
+        };
+        for (whole, part) in [("👨‍👩‍👧", "👨"), ("👋🏿", "👋"), ("🇮🇳", "🇮🇹"), ("1️⃣", "2️⃣"), ("🏴‍☠️", "🏴")] {
+            assert!(color(whole) != color(part), "{whole} looks like {part}");
+        }
+        assert!(matches!(f.render('❤', &['\u{fe0e}'], 0, 1), Tile::Mask(_)), "asked for without color");
     }
 }

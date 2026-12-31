@@ -776,7 +776,7 @@ mod tests {
         let flow = Flow::new();
         flow.log.store(true, std::sync::atomic::Ordering::Release);
         let mut f = Filter::new(Pieces(text.into_bytes(), 4096), flow.clone(), Graphics::new(), Box::new(|_| {}));
-        let mut term = Term::new(Config { history: HISTORY }, Size { cols: 40, lines: 10 }, ());
+        let mut term = Term::new(Config { history: HISTORY, graphemes: true }, Size { cols: 40, lines: 10 }, ());
         let mut parser = Parser::new();
         let mut buf = vec![0; 1 << 20];
         let mut feed = |term: &mut Term<()>, reads: usize| {

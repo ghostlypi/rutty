@@ -371,7 +371,7 @@ impl App {
         // Start the shell before finishing GPU setup; both take a while.
         let px = window.inner_size();
         let size = grid_size(px, &fonts, self.cfg.padding);
-        let term_cfg = TermConfig { history: self.cfg.history };
+        let term_cfg = TermConfig { history: self.cfg.history, graphemes: self.cfg.graphemes };
         let term = Arc::new(FairMutex::new(Term::new(term_cfg, size, self.proxy.clone())));
         self.shell_started = self.opts.command.is_none().then(Instant::now);
         let (prog, args) = match self.opts.command.take().or(self.cfg.shell.take()) {
