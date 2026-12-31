@@ -19,9 +19,10 @@ use flow::{Flow, Mode, Rate};
 use font::Fonts;
 use polling::{Event as PollEvent, Poller};
 use gpu::{Boot, Choice, Gpu, Params, Pictures};
-use screen::Screen;
+use screen::{Compose, Screen};
+use base64::Engine;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -141,7 +142,10 @@ struct Stats {
 /// Everything that exists once the window does. Field order is drop order.
 struct Win {
     gpu: Gpu,
-    clipboard: smithay_clipboard::Clipboard,
+    /// Shared with the thread that answers a program: whoever holds the clipboard may be slow.
+    clipboard: Arc<Mutex<smithay_clipboard::Clipboard>>,
+    /// Such a thread is at work.
+    answering: Arc<AtomicBool>,
     window: Arc<Window>,
     term: Arc<FairMutex<Term<Proxy>>>,
     pty: Sender,
@@ -154,7 +158,23 @@ struct Win {
     resized: bool,
 }
 
+impl Win {
+    fn store(&self, primary: bool, text: String) {
+        let put = move |c: &smithay_clipboard::Clipboard| if primary { c.store_primary(text) } else { c.store(text) };
+        if let Ok(c) = self.clipboard.try_lock() {
+            return put(&c);
+        }
+        let c = self.clipboard.clone();
+        std::thread::spawn(move || put(&c.lock().unwrap()));
+    }
+}
+
 struct App {
+    /// What an input method is composing, and its cursor in it.
+    preedit: Option<(String, Option<(usize, usize)>)>,
+    /// Where the desktop thinks the cursor is, for the list of suggestions.
+    ime_at: Option<[i32; 2]>,
+    ime_on: bool,
     published: Option<flow::Published>,
     cfg: Config,
     opts: Options,
@@ -298,6 +318,9 @@ fn main() {
         seen_bytes: 0,
         title: String::new(),
         notice: None,
+        preedit: None,
+        ime_at: None,
+        ime_on: false,
     };
     app.title = app.opts.title.clone();
     app.flow.log.store(app.cfg.output == Mode::Log, Ordering::Release);
@@ -413,7 +436,7 @@ impl App {
         gpu.gpu_ms = self.opts.stats.then(Vec::new);
         let RawDisplayHandle::Wayland(d) = display else { return Err("rutty needs Wayland".into()) };
         // SAFETY: the display lives until the event loop is dropped, after `Win`.
-        let clipboard = unsafe { smithay_clipboard::Clipboard::new(d.display.as_ptr()) };
+        let clipboard = Arc::new(Mutex::new(unsafe { smithay_clipboard::Clipboard::new(d.display.as_ptr()) }));
         if self.opts.stats {
             eprintln!("rutty: {} on {}, cell {}x{}", px_str(px), gpu.name, fonts.m.w, fonts.m.h);
         }
@@ -421,7 +444,7 @@ impl App {
         let last = Params::default();
         let tx = self.proxy.tx.clone();
         goodbye::watch(move || drop(tx.send_event(Event::Leaving)));
-        self.win = Some(Win { gpu, clipboard, window, term, pty, pty_file, fonts, screen, pictures: Pictures::default(), size, last, resized: false });
+        self.win = Some(Win { gpu, clipboard, answering: Default::default(), window, term, pty, pty_file, fonts, screen, pictures: Pictures::default(), size, last, resized: false });
         Ok(())
     }
 
@@ -448,6 +471,10 @@ impl App {
         (self.due, self.last_draw) = (None, t0);
         self.drawn_bytes = self.flow.bytes.load(Ordering::Relaxed);
         let mut term = w.term.lock();
+        w.screen.compose = self.preedit.as_ref().map(|(text, at)| {
+            let c = term.cursor();
+            Compose { text: text.clone(), at: *at, row: c.line + term.offset(), col: c.col }
+        });
         let range = w.screen.update(&mut term, &self.cfg.palette, &mut w.fonts);
         let m = w.fonts.m;
         let color = |i: usize| term.color(i).unwrap_or(self.cfg.palette[i]);
@@ -486,7 +513,21 @@ impl App {
             };
         }
         drop(term);
-        let blinks = blinking && self.focused && p.cursor_shape != 0;
+        let mut composing = false;
+        if w.screen.compose.as_ref().is_some_and(|c| c.row < w.screen.rows) {
+            composing = true;
+            p.cursor = [w.screen.compose_col.unwrap_or(0) as i32, row as i32];
+            p.cursor_width = 1;
+            p.cursor_shape = if w.screen.compose_col.is_some() { 2 } else { 0 };
+        }
+        // The suggestions open next to this, so tell even if the program hides its cursor.
+        let place = [if composing && p.cursor_shape != 0 { p.cursor[0] } else { col as i32 }, row as i32];
+        if self.ime_on && self.ime_at != Some(place) && row < w.screen.rows {
+            self.ime_at = Some(place);
+            let at = |i: usize, size: usize| place[i] * size as i32 + self.cfg.padding as i32;
+            w.window.set_ime_cursor_area(PhysicalPosition::new(at(0, m.w), at(1, m.h)), PhysicalSize::new(m.w as u32, m.h as u32));
+        }
+        let blinks = blinking && !composing && self.focused && p.cursor_shape != 0;
         if blinks {
             if self.blink_at.is_none() {
                 (self.blink_on, self.blink_at) = (true, Some(Instant::now() + BLINK));
@@ -735,7 +776,9 @@ impl App {
 
     fn paste(&mut self, primary: bool) {
         let Some(w) = &self.win else { return };
-        let text = if primary { w.clipboard.load_primary() } else { w.clipboard.load() };
+        let c = w.clipboard.lock().unwrap();
+        let text = if primary { c.load_primary() } else { c.load() };
+        drop(c);
         let Ok(text) = text else { return };
         if text.is_empty() {
             return;
@@ -753,7 +796,7 @@ impl App {
         let Some(w) = &self.win else { return };
         let text = w.term.lock().selected_text();
         if let Some(text) = text.filter(|t| !t.is_empty()) {
-            if primary { w.clipboard.store_primary(text) } else { w.clipboard.store(text) }
+            w.store(primary, text);
         }
     }
 
@@ -1102,8 +1145,21 @@ impl ApplicationHandler<Event> for App {
             }
             TermEvent::Title(t) => self.set_title(t.unwrap_or_else(|| self.opts.title.clone())),
             TermEvent::Reply(s) => self.write(s.into_bytes()),
-            TermEvent::Copy { primary: false, text } => w.clipboard.store(text),
-            TermEvent::Copy { primary: true, text } => w.clipboard.store_primary(text),
+            TermEvent::Copy { primary, text } => w.store(primary, text),
+            TermEvent::Paste { primary, prefix, end } if self.cfg.clipboard_read => {
+                if w.answering.swap(true, Ordering::AcqRel) {
+                    return self.write(format!("\x1b]{prefix}{end}").into_bytes()); // one at a time
+                }
+                let (clipboard, answering, tx) = (w.clipboard.clone(), w.answering.clone(), self.proxy.tx.clone());
+                std::thread::spawn(move || {
+                    let c = clipboard.lock().unwrap();
+                    let text = if primary { c.load_primary() } else { c.load() }.unwrap_or_default();
+                    drop(c);
+                    answering.store(false, Ordering::Release);
+                    let text = base64::engine::general_purpose::STANDARD.encode(text);
+                    drop(tx.send_event(Event::Term(TermEvent::Reply(format!("\x1b]{prefix}{text}{end}")))));
+                });
+            }
             TermEvent::Color { index, prefix, end } => {
                 let set = w.term.lock().color(index);
                 let [_, r, g, b] = set.unwrap_or(self.cfg.palette[index]).to_be_bytes();
@@ -1164,7 +1220,22 @@ impl ApplicationHandler<Event> for App {
                 }
                 self.key(event)
             }
-            WindowEvent::Ime(Ime::Commit(s)) => self.input(s.into_bytes()),
+            WindowEvent::Ime(ime) => {
+                let old = self.preedit.take();
+                match ime {
+                    Ime::Enabled => (self.ime_on, self.ime_at) = (true, None),
+                    Ime::Disabled => self.ime_on = false,
+                    Ime::Commit(s) => self.input(s.into_bytes()),
+                    Ime::Preedit(text, at) if !text.is_empty() => {
+                        self.preedit = Some((text, at));
+                        self.input(&b""[..]); // back to the bottom, as when typing
+                    }
+                    Ime::Preedit(..) => {}
+                }
+                if let (true, Some(w)) = (self.preedit != old, &self.win) {
+                    w.window.request_redraw();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => self.mouse_moved(position),
             WindowEvent::MouseInput { state, button, .. } => self.mouse_button(button, state == ElementState::Pressed),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),

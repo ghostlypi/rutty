@@ -108,6 +108,21 @@ you edit a line with such a character in it. This turns it off:
 
 Programs can switch it themselves (mode 2027), as Zellij does.
 
+## Chinese, Japanese and Korean
+
+Text shows at the cursor while an input method (ibus, fcitx5) composes it, with its suggestions next to
+it. The program gets it once you confirm.
+
+## The clipboard
+
+Programs can put text into the clipboard, and read what is in it (OSC 52), which lets `vim` on another
+computer paste what you copied on this one. **Any program you run can read it then**, over SSH too, and
+that may be a password. To refuse:
+
+    "terminal": { "clipboard_read": false }
+
+Zellij has its own switch, which is off: `dangerously_enable_paste_buffer_read true` in its settings.
+
 ## Images
 
 The Kitty graphics protocol, directly and through Zellij: PNG, RGB and RGBA, sent inline, by
@@ -181,5 +196,4 @@ window then one row, and reports GPU busy time and FPS.
 
 ## Not supported
 
-X11, ligatures, Sixel, animated images and images behind text (they are drawn on top), IME pre-edit display (committed text works), and letting
-programs read the clipboard (OSC 52 paste).
+X11, ligatures, Sixel, animated images, and images behind text (they are drawn on top).

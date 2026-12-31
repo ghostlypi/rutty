@@ -224,6 +224,39 @@ def copies_and_pastes(s):
     same(text, "o 漢字 three", "pasted")
 
 
+ASKER = """
+import os, sys, time, tty
+tty.setraw(0)
+print("\\x1b[?25lsecret words", end="", flush=True)
+out = open({log!r}, "wb", 0)
+out.write(b"up;")
+while True:
+    b = os.read(0, 4096)
+    out.write(b)
+    if b == b"w":
+        os.write(1, b"\\x1b]52;c;5ryi5a2X\\x07")
+    if b == b"q":
+        os.write(1, b"\\x1b]52;c;?\\x07" + b"\\x1b[5n")
+"""
+
+
+@test
+def programs_may_read_the_clipboard(s):
+    for allowed in True, False:
+        log = s.path("keys" + str(allowed))
+        p = s.rutty(*python(ASKER.format(log=log)), config="" if allowed else "[terminal]\nclipboard_read = false")
+        settled(log)
+        s.key("w")
+        time.sleep(0.4)
+        s.key("q")
+        until(lambda: b"\x1b[0n" in read(log), 3, "an answer to the other question")
+        time.sleep(0.5)
+        answer = b"\x1b]52;c;5ryi5a2X\x07" in read(log)
+        same(answer, allowed, f"whether it was told, being allowed: {allowed}, got {read(log)!r}")
+        p.terminate()
+        p.wait(5)
+
+
 # What only rutty has.
 
 

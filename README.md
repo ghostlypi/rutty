@@ -68,7 +68,7 @@ cargo build --release
 ./target/release/rutty
 ```
 
-Not supported: X11, ligatures, Sixel images, and showing text while an input method is still composing it.
+Not supported: X11, ligatures and Sixel images.
 
 ## The parts
 

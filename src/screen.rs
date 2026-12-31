@@ -5,6 +5,8 @@ use crate::graphics::{Tag, parse_tag};
 use rutty_term::{Color, Listener, Point, Span as Selected, Term, attr};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// glyph slot (16) | colour (1) | underline style (3) | strike (1), fg, bg, line colour.
 #[repr(C)]
@@ -144,6 +146,23 @@ impl Atlas {
     }
 }
 
+/// Text an input method is still composing, shown over the grid. The program does not know of it.
+#[derive(Clone, PartialEq, Default, Debug)]
+pub struct Compose {
+    pub text: String,
+    /// The part being worked on, in bytes: an empty one is a cursor, None hides it.
+    pub at: Option<(usize, usize)>,
+    /// Where the program's cursor is on the screen.
+    pub row: usize,
+    pub col: usize,
+}
+
+/// `text` in characters as the grid has them, with their start in bytes and their width.
+fn pieces(text: &str) -> Vec<(usize, Vec<char>, usize)> {
+    let parts = text.grapheme_indices(true).map(|(at, g)| (at, g.chars().filter(|c| !c.is_control()).collect::<Vec<_>>(), g.width().clamp(1, 2)));
+    parts.filter(|(_, g, _)| !g.is_empty()).collect()
+}
+
 pub struct Screen {
     pub cols: usize,
     pub rows: usize,
@@ -158,6 +177,11 @@ pub struct Screen {
     line: Vec<Cell>,
     row: Vec<rutty_term::Cell>,
     selection: Option<Selected>,
+    /// None while nothing is being composed.
+    pub compose: Option<Compose>,
+    composed: Option<Compose>,
+    /// The composing cursor's column.
+    pub compose_col: Option<usize>,
     all: bool,
 }
 
@@ -203,6 +227,9 @@ impl Screen {
             line: vec![],
             row: vec![],
             selection: None,
+            compose: None,
+            composed: None,
+            compose_col: None,
             all: true,
         }
     }
@@ -231,6 +258,13 @@ impl Screen {
         let mut far = false;
         all |= term.changes(|r| if r < 1024 { damaged[r / 64] |= 1 << (r % 64) } else { far = true });
         all |= far;
+
+        if self.compose != self.composed {
+            for r in [&self.compose, &self.composed].into_iter().flatten().map(|c| c.row) {
+                if r < 1024 { damaged[r / 64] |= 1 << (r % 64) } else { all = true }
+            }
+            self.composed = self.compose.clone();
+        }
 
         let mut changed = self.build(term, palette, fonts, |r| all || r < 1024 && damaged[r / 64] >> (r % 64) & 1 != 0);
         if self.atlas.full {
@@ -308,6 +342,9 @@ impl Screen {
                 }
                 self.line.push(Cell([glyph, fg, bg, deco]));
             }
+            if self.compose.as_ref().is_some_and(|c| c.row == r) {
+                self.overlay(&row, ctx.color(Color::Default, false, 256), ctx.color(Color::Default, false, 257), fonts);
+            }
             let old = &mut self.cells[r * self.cols..][..self.cols];
             if let Some(first) = old.iter().zip(&self.line).position(|(a, b)| a != b) {
                 let last = old.iter().zip(&self.line).rposition(|(a, b)| a != b).unwrap_or(first);
@@ -319,6 +356,48 @@ impl Screen {
         }
         self.row = row;
         range
+    }
+
+    /// Puts what is being composed into `line`.
+    fn overlay(&mut self, row: &[rutty_term::Cell], fg: u32, bg: u32, fonts: &mut Fonts) {
+        let Some(c) = &self.compose else { return };
+        let cols = self.line.len();
+        let parts = pieces(&c.text);
+        let total: usize = parts.iter().map(|p| p.2).sum();
+        let before = |at: usize| parts.iter().filter(|p| p.0 < at).map(|p| p.2).sum::<usize>();
+        let (from, to) = c.at.unwrap_or((usize::MAX, usize::MAX));
+        // Room for the cursor behind it. What does not fit moves left, then out of the window.
+        let start = c.col.min(cols.saturating_sub(total + 1));
+        let cursor = c.at.map_or(total, |_| before(from)).min(total);
+        let skip = (start + cursor + 1).saturating_sub(cols);
+        let (mut x, mut first, mut end) = (0, None, 0);
+        for (at, g, width) in &parts {
+            let left = x;
+            x += width;
+            if left < skip || start + x - skip > cols {
+                continue;
+            }
+            let col = start + left - skip;
+            let marks = Some(&g[1..]).filter(|m| !m.is_empty());
+            let glyph = if g[0] == ' ' { 0 } else { self.atlas.get(fonts, g[0], 0, *width, marks) };
+            let (fg, bg) = if (from..to).contains(at) { (bg, fg) } else { (fg, bg) };
+            for i in 0..*width {
+                let glyph = if glyph & 0xffff == 0 { 0 } else { glyph + i as u32 };
+                self.line[col + i] = Cell([glyph | 1 << 17, fg, bg, fg]);
+            }
+            first.get_or_insert(col);
+            end = col + width;
+        }
+        // Halves of wide characters that stick out would look broken.
+        if let Some(first) = first {
+            if first > 0 && row[first].is_spacer() {
+                self.line[first - 1].0[0] &= !0x1ffff;
+            }
+            if end < cols && row[end].is_spacer() {
+                self.line[end].0[0] &= !0x1ffff;
+            }
+        }
+        self.compose_col = c.at.map(|_| (start + cursor - skip).min(cols - 1));
     }
 }
 
@@ -366,5 +445,40 @@ mod tests {
             assert!(s.cells[0].0[0] & 0xffff != 0);
             assert!(!s.atlas.full);
         }
+    }
+
+    #[test]
+    fn composing_covers_the_row_and_leaves_no_trace() {
+        let mut fonts = Fonts::new("monospace", 16.0).unwrap();
+        let mut term = Term::new(Default::default(), Size { cols: 10, lines: 3 }, ());
+        let palette = std::array::from_fn(|i| i as u32);
+        let mut s = Screen::new((fonts.m.w, fonts.m.h));
+        Parser::new().advance(&mut term, "a漢漢漢bcd\x1b[1;2H".as_bytes());
+        s.update(&mut term, &palette, &mut fonts);
+        let before = s.cells.clone();
+        let mut show = |text: &str, at, col| {
+            s.compose = Some(Compose { text: text.into(), at, row: 0, col });
+            assert_eq!(s.update(&mut term, &palette, &mut fonts), Some((0, 1)));
+            let line = &s.cells[..10];
+            let under = (0..10).filter(|i| line[*i].0[0] >> 17 == 1).collect::<Vec<_>>();
+            let inverse = (0..10).filter(|i| line[*i].0[2] == 256).collect::<Vec<_>>();
+            (under, inverse, s.compose_col, (0..10).map(|i| (line[i].0[0] & 0xffff != 0) as u8).collect::<Vec<_>>())
+        };
+        // One letter and a wide one, over one and a half: the other half goes.
+        assert_eq!(show("x日", Some((4, 4)), 1), (vec![1, 2, 3], vec![], Some(4), vec![1, 1, 1, 1, 0, 1, 1, 1, 1, 1]));
+        // From the second half of a wide one on.
+        assert_eq!(show("x", None, 2), (vec![2], vec![], None, vec![1, 0, 1, 1, 1, 1, 1, 1, 1, 1]));
+        // The part being chosen is inverted.
+        assert_eq!(show("日本語", Some((3, 6)), 0).1, [2, 3]);
+        // At the edge it moves left, and shows the end of what is longer than the row.
+        let (under, _, at, _) = show("日本", Some((6, 6)), 9);
+        assert_eq!((under, at), (vec![5, 6, 7, 8], Some(9)));
+        let (under, _, at, _) = show("あいうえおかき", Some((21, 21)), 3);
+        assert_eq!((under, at), (vec![1, 2, 3, 4, 5, 6, 7, 8], Some(9)));
+        let (under, _, at, _) = show("あいうえおかき", Some((0, 0)), 3);
+        assert_eq!((under, at), ((0..10).collect(), Some(0)));
+        s.compose = None;
+        assert_eq!(s.update(&mut term, &palette, &mut fonts), Some((0, 1)));
+        assert!(s.cells == before);
     }
 }

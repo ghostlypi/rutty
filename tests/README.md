@@ -27,3 +27,5 @@ Measuring keeps this computer's best results in `target/ci/best.json` and fails 
 worse. Delete that file after a change that is meant to cost something. The limits on memory (14 MB
 idle without the graphics libraries, 64 in a flood with them, 95 with 100,000 lines of history) and on
 idling (no frames, no processor time) are fixed.
+
+`tests/composing/run.sh` types Chinese, Korean and Japanese with a real input method, in a container.

@@ -22,6 +22,8 @@ smithay-clipboard = "0.7"
 swash = "0.2"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 toml = "0.9"
+unicode-segmentation = "1"
+unicode-width = "0.2"
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 
 [build-dependencies]

@@ -126,6 +126,8 @@ pub struct Config {
     pub shell: Option<(String, Vec<String>)>,
     pub history: usize,
     pub graphemes: bool,
+    /// Programs may read the clipboard.
+    pub clipboard_read: bool,
     pub columns: usize,
     pub lines: usize,
     pub padding: u32,
@@ -185,6 +187,10 @@ impl Config {
         pal[267] = col("colors.primary.bright_foreground".into(), pal[256]);
         pal[268] = col("colors.primary.dim_foreground".into(), dim(pal[256]));
 
+        // Alacritty's name for it counts too, so that a "no" there stays one.
+        let osc52 = get(t, "terminal.osc52").and_then(Value::as_str);
+        let clipboard_read = get(t, "terminal.clipboard_read").and_then(Value::as_bool);
+        let clipboard_read = clipboard_read.unwrap_or(!osc52.is_some_and(|s| ["disabled", "onlycopy"].contains(&&*s.to_lowercase())));
         let shell = match get(t, "terminal.shell") {
             Some(Value::String(s)) => Some((s.clone(), vec![])),
             Some(Value::Table(s)) => s.get("program").and_then(Value::as_str).map(|p| {
@@ -240,6 +246,7 @@ impl Config {
             size: size.unwrap_or(11.25).clamp(4.0, 100.0) as f32,
             shell,
             history: int("scrolling.history", 10_000).min(100_000) as usize,
+            clipboard_read,
             graphemes: get(t, "terminal.grapheme_clusters").and_then(Value::as_bool).unwrap_or(true),
             columns: int("window.dimensions.columns", 0).min(1000) as usize,
             lines: int("window.dimensions.lines", 0).min(1000) as usize,
@@ -360,5 +367,15 @@ mod tests {
         for (key, mods) in zellij {
             assert_eq!(c.action(key, key, mods), None, "{key} {mods:?}");
         }
+    }
+
+    #[test]
+    fn who_may_read_the_clipboard() {
+        let read = |s: &str| Config::from_table(&s.parse().unwrap()).clipboard_read;
+        assert!(read(""));
+        assert!(!read("[terminal]\nclipboard_read = false"));
+        assert!(!read("[terminal]\nosc52 = \"OnlyCopy\""));
+        assert!(read("[terminal]\nosc52 = \"CopyPaste\""));
+        assert!(read("[terminal]\nosc52 = \"Disabled\"\nclipboard_read = true"));
     }
 }
