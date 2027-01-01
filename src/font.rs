@@ -298,6 +298,10 @@ impl Fonts {
         let known: Vec<&Face> = self.fallback.iter().chain(&self.faces).collect();
         let family = if color == Some(true) { "emoji" } else { &self.family };
         let f = load(&self.fc, &known, family, style & 1 != 0, style & 2 != 0, Some(c), color)?;
+        if f.gid(c) == 0 && color.is_some() {
+            // Better with the wrong colors than not at all.
+            return self.face_for(c, style, None);
+        }
         if f.gid(c) == 0 {
             // Nothing has it: show the primary font's missing-glyph box.
             return Some(self.faces[style].clone());
@@ -636,6 +640,12 @@ mod tests {
         for (whole, part) in [("👨‍👩‍👧", "👨"), ("👋🏿", "👋"), ("🇮🇳", "🇮🇹"), ("1️⃣", "2️⃣"), ("🏴‍☠️", "🏴")] {
             assert!(color(whole) != color(part), "{whole} looks like {part}");
         }
-        assert!(matches!(f.render('❤', &['\u{fe0e}'], 0, 1), Tile::Mask(_)), "asked for without color");
+        // Without color if any font has it so, as not everywhere; but never nothing.
+        let plain = load(&f.fc, &[], "monospace", false, false, Some('❤'), Some(false)).is_some_and(|f| f.gid('❤') != 0);
+        match f.render('❤', &['\u{fe0e}'], 0, 1) {
+            Tile::Mask(_) => assert!(plain, "a box for a missing character"),
+            Tile::Color(_) => assert!(!plain, "asked for without color"),
+            Tile::Blank => panic!("nothing at all"),
+        }
     }
 }
