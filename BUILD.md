@@ -6,7 +6,7 @@ For Linux packages see [Installing](docs/manual.md#installing) in the manual.
 
 ```sh
 xcode-select --install                       # once: Apple's compiler tools; all of Xcode is not needed
-git submodule update --init term view zellij # once: the emulator, the viewer and Zellij
+git submodule update --init term view        # once: the emulator and the viewer
 ./package-mac.sh                             # both apps, into dist/
 ```
 
@@ -23,8 +23,7 @@ needs `ffmpeg` in the shell's `PATH`.
 The two differ only in the driver that turns Vulkan into Metal. [KosmicKrisp](https://docs.mesa3d.org/drivers/kosmickrisp.html)
 is Mesa's and needs Metal 4; [MoltenVK](https://github.com/KhronosGroup/MoltenVK) also runs on what came before.
 
-The first time takes long, most of it for Zellij. Later builds only redo what changed.
-For a quick one: `ZELLIJ=0 ./package-mac.sh kosmickrisp`.
+The first time takes longest. Later builds only redo what changed.
 
 ## Settings
 
@@ -32,7 +31,6 @@ For a quick one: `ZELLIJ=0 ./package-mac.sh kosmickrisp`.
 | --- | --- |
 | `SIGN` | the identity to sign with, such as `"Developer ID Application: Name (TEAM)"` |
 | `NOTARY` | a `notarytool` profile, to have Apple notarize the app; needs `SIGN` |
-| `ZELLIJ=0` | leave Zellij out |
 | `JOBS` | how many compilers to run at once, in total; otherwise one for each core |
 | `KEEP` | where to keep what can be used again; otherwise `target/packages` |
 
@@ -52,8 +50,8 @@ SIGN="Developer ID Application: Name (TEAM)" NOTARY=rutty ./package-mac.sh
 
 ## What it does
 
-1. Installs the Rust that rutty and Zellij ask for into `target/packages`, not into your system.
-2. Builds rutty, rutty-view and Zellij, for each processor at the same time. The logs are `target/packages/mac-*.log`.
+1. Installs the Rust that rutty needs into `target/packages`, not into your system.
+2. Builds rutty and rutty-view, for each processor at the same time. The logs are `target/packages/mac-*.log`.
 3. Downloads the driver, and stops if its SHA-256 is not the one in `packaging/mac/`.
 4. Puts together the app, with everything the driver needs in `Contents/Frameworks`, and signs it.
 5. Starts each program once, checks that nothing outside the app is needed, and makes the `.dmg`.

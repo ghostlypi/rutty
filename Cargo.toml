@@ -54,4 +54,4 @@ strip = "debuginfo"
 [workspace]
 members = ["term", "view"]
 default-members = [".", "view"]
-exclude = ["term/compare", "zellij"]
+exclude = ["term/compare"]

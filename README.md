@@ -38,9 +38,6 @@ Why not? rutty comes with a built-in viewer which supports pictures and also mot
 #### What if I just have to deal with verbose processes?
 rutty can jump ahead to the end of a dump and let you scroll back to investigate your logs after the fact, rather than drawing every line on the way. Ctrl+Shift+M switches between the `live`, `jump` and `log` modes.
 
-#### Bundled Zellij with Enhancements
-Bringing two great open source projects together with a couple of adaptations that just make the experience stand out. The included Zellij integrates with rutty's configurable frame rate caps, viewing modes, and even prevents the panes from drifting away from your cursor.
-
 ## Installing
 
 You need Linux with Wayland and a graphics driver with Vulkan 1.3. Playing video also needs `ffmpeg`.
@@ -53,10 +50,10 @@ Packages are on the [releases page](https://jit.ghostlypi.com/ghostlypi/rutty/re
 | Debian 12, Ubuntu 22.04 and later | `sudo apt install ./rutty_<version>-1_<processor>.deb` |
 | Other Linux with glibc 2.35 or later | unpack the `.tar.gz` anywhere and start `bin/rutty` |
 
-To build them yourself you need `podman`. rutty comes in four repositories, and this one fetches the others:
+To build them yourself you need `podman`. rutty comes in three repositories, and this one fetches the others:
 
 ```sh
-git submodule update --init   # the emulator, the viewer and Zellij
+git submodule update --init   # the emulator and the viewer
 ./package.sh amd64            # or arm64, riscv64, or nothing for all three; into dist/
 ```
 
@@ -82,14 +79,13 @@ Not supported: X11.
 | rutty | the terminal's window: drawing, keys, settings, packages | |
 | [rutty-terminal](https://jit.ghostlypi.com/ghostlypi/rutty-terminal) | the emulator: what programs print, the screen, history | `term/` |
 | [rutty-viewer](https://jit.ghostlypi.com/ghostlypi/rutty-viewer) | `rutty-view`, for pictures and video | `view/` |
-| [zellij](https://jit.ghostlypi.com/ghostlypi/zellij) | the bundled Zellij: a release plus our changes, on the branch `rutty` | `zellij/` |
 
 ## Honorable Mentions
 aehmttw -- Graphics Guru\
 tap -- For his work on GPU Busy which was instrumental in benchmarking\
 ghostty team -- For setting a competitive benchmark, and for tests that rutty learns from\
 alacritty team -- for a 5 star cross platform terminal emulator, whose terminal code rutty was built on until 0.1.4, and is still tested against\
-zellij team -- for the multiplexer that ships with rutty
+zellij team -- for the multiplexer that shipped with rutty until 0.1.7
 
 ## Acknowledgments
 
@@ -100,11 +96,10 @@ rutty stands on other people's work:
 **Pictures and video:** [image](https://github.com/image-rs/image), [resvg](https://github.com/linebender/resvg), [fast_image_resize](https://github.com/Cykooz/fast_image_resize) and [FFmpeg](https://ffmpeg.org).\
 **Everything in between:** [smithay-clipboard](https://github.com/Smithay/smithay-clipboard), [polling](https://github.com/smol-rs/polling), [memchr](https://github.com/BurntSushi/memchr), [serde_json](https://github.com/serde-rs/json), [toml](https://github.com/toml-rs/toml), [miniz_oxide](https://github.com/Frommi/miniz_oxide), and the [Rust](https://www.rust-lang.org) project itself.\
 **Protocols:** [Kitty](https://sw.kovidgoyal.net/kitty/), for the graphics and keyboard protocols that rutty speaks.\
-**Tests:** cases from [Ghostty](https://github.com/ghostty-org/ghostty) (MIT), [libvterm](https://github.com/neovim/libvterm) (MIT, by Paul Evans) and [Alacritty](https://github.com/alacritty/alacritty) (Apache 2.0) keep the emulator honest; their licences are in `term/tests/LICENSES`. The window tests run on GNOME's [Mutter](https://gitlab.gnome.org/GNOME/mutter).\
-**Bundled:** [Zellij](https://github.com/zellij-org/zellij) (MIT), with three changes of ours.
+**Tests:** cases from [Ghostty](https://github.com/ghostty-org/ghostty) (MIT), [libvterm](https://github.com/neovim/libvterm) (MIT, by Paul Evans) and [Alacritty](https://github.com/alacritty/alacritty) (Apache 2.0) keep the emulator honest; their licences are in `term/tests/LICENSES`. The window tests run on GNOME's [Mutter](https://gitlab.gnome.org/GNOME/mutter).
 
 ## License
 
-[BSD 3-Clause](LICENSE), and so are the emulator and the viewer. The bundled Zellij stays under its MIT licence.
+[BSD 3-Clause](LICENSE), and so are the emulator and the viewer.
 
 [^1]: In `log` mode, once you scroll back to read: when the scrollback is full, the program waits for you instead of pushing lines out. Otherwise rutty keeps as many lines as your history setting allows.

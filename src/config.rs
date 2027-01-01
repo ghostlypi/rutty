@@ -50,7 +50,7 @@ const ACTIONS: [(&str, Action); 16] = [
     ("OutputLog", Action::OutputLog),
 ];
 
-/// Kept clear of Zellij's keys; a test holds this list against them.
+/// Kept clear of Zellij's keys, for those who run it; a test holds this list against them.
 const DEFAULTS: [(&str, &str, Action); 14] = [
     ("c", "Control|Shift", Action::Copy),
     ("v", "Control|Shift", Action::Paste),

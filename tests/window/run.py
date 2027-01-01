@@ -338,36 +338,6 @@ def ligatures(s):
 
 
 @test
-def ligatures_in_zellij(s):
-    zellij = ROOT + "/bundle/zellij"
-    if not os.path.exists(zellij):
-        raise Skip("run ./bundle-zellij.sh")
-    joining_font(s)
-    name = f"t{os.getpid()}l"
-    do = lambda *a: subprocess.run([zellij, *a], env=s.env, capture_output=True, text=True, timeout=10)
-    os.mkdir(s.path("config/zellij"))
-    s.write("config/zellij/config.kdl", "show_startup_tips false\nshow_release_notes false\n")
-    s.write("go", "clear; printf '\\n=> = >\\n'; touch shown; sleep 60\n")
-    shell = f"""[terminal.shell]\nprogram = "bash"\nargs = ["--norc", "-c", "exec zellij -s {name}"]"""
-
-    def go():
-        until(lambda: name in do("list-sessions", "-ns").stdout, 10, "a session")
-        time.sleep(1)
-        for _ in range(5):  # the first keys can go to its welcome screen
-            s.type("sh go\n")
-            time.sleep(0.5)
-            if os.path.exists(s.path("shown")):
-                break
-    try:
-        p = s.picture("--working-directory", s.dir, after=6000, do=go, config=JOINING % "true" + shell)
-    finally:
-        do("delete-session", "--force", name)
-    alone = s.picture("-e", "sh", "-c", f"cat {s.write('t', chr(27) + '[?25l=> = >')}; sleep 60", config=JOINING % "true")
-    want = alone.pixels(0, 0, 6)
-    assert any(p.pixels(l, c, 6) == want for l in range(6) for c in range(3)), "the same arrow through Zellij"
-
-
-@test
 def sixel_images(s):
     # 40 by 60 pixels: red above, blue below. Then text in its middle, and spaces over its last row.
     six = "\x1bP0;1q\"1;1;40;60#1;2;80;0;0#2;2;0;0;80" + "#1!40~-" * 5 + "#2!40~-" * 4 + "#2!40~\x1b\\"
@@ -466,40 +436,6 @@ def odd_settings_do_not_stop_it(s):
     same(p.cell(29, 99), (5, 6, 7), "it draws")
 
 
-@test
-def zellij_inside(s):
-    zellij = ROOT + "/bundle/zellij"
-    if not os.path.exists(zellij):
-        raise Skip("run ./bundle-zellij.sh")
-    name = "test" + os.path.basename(s.dir)[3:]
-    do = lambda *a: subprocess.run([zellij, *a], env=s.env, capture_output=True, text=True, timeout=10)
-    os.mkdir(s.path("config/zellij"))
-    s.write("config/zellij/config.kdl", "show_startup_tips false\nshow_release_notes false\n")
-    s.write("go", f"clear; cat i; type zellij > which\n")
-    s.write("i", image(90, 40, (200, 90, 40)))
-    try:
-        shell = f"""[terminal.shell]\nprogram = "bash"\nargs = ["--norc", "-c", "exec zellij -s {name}"]"""
-
-        def go():
-            until(lambda: name in do("list-sessions", "-ns").stdout, 10, "a session of the bundled Zellij")
-            time.sleep(1)
-            for _ in range(5):  # the first keys can go to its welcome screen
-                s.type("sh go\n")
-                time.sleep(0.5)
-                if read(s.path("which")):
-                    break
-
-        p = s.picture("--working-directory", s.dir, config=shell, after=6000, do=go)
-        assert zellij.encode() in read(s.path("which")) or b"/rutty/" in read(s.path("which")), f"zellij inside is {read(s.path('which'))!r}"
-        found = sum(p.at(x, y) == (200, 90, 40) for x in range(0, p.w, 9) for y in range(0, p.h, 10))
-        same(found, 40, "a picture through Zellij, in samples")
-    finally:
-        do("delete-session", "--force", name)
-
-
-# Measuring.
-
-
 @measure
 def nothing_is_drawn_when_idle(s):
     p = s.rutty("-e", "sleep", "60", debug=True)
@@ -566,17 +502,22 @@ def start(s):
 
 @measure
 def speed(s):
+    """As `cat` is in a shell. And "raw": the file has the line endings already and the system passes it on
+    as it is, which takes it less time than rutty."""
     r = {}
-    for f in floods(s):
+    for f, mode in [(f, m) for f in floods(s) for m in ("cbreak", "raw")]:
+        name = os.path.basename(f)[:-4] + (" text" if mode == "cbreak" else " raw")
+        if mode == "raw":
+            f = s.write("raw.txt", read(f).replace(b"\n", b"\r\n"))
         times = []
         for _ in range(5):
             code = f"""import subprocess,time,os,tty
-tty.setraw(0); t=time.time(); subprocess.run(['cat',{f!r},{f!r},{f!r}]); os.write(1,b'\\x1b[c')
+tty.set{mode}(0); t=time.time(); subprocess.run(['cat',{f!r},{f!r},{f!r}]); os.write(1,b'\\x1b[c')
 while not os.read(0,99).endswith(b'c'): pass
 open({s.path('t')!r},'w').write(str(time.time()-t))"""
             s.rutty(*python(code)).wait(30)
             times.append(3 * os.path.getsize(f) / 1e6 / float(read(s.path("t"))))
-        r[os.path.basename(f)[:-4] + " text"] = median(times)
+        r[name] = median(times)
     return "MB/s", True, r
 
 

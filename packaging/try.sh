@@ -11,9 +11,8 @@ esac
 at=${at:-/usr}
 rutty --version
 rutty-view --version
-"$at/lib/rutty/zellij" --version
 # Everything it loads while running must have come along, except for the .tar.gz.
-[ "$at" != /usr ] || for l in libvulkan.so.1 libwayland-client.so.0 libxkbcommon.so.0 libfontconfig.so.1 libsystemd.so.0; do
+[ "$at" != /usr ] || for l in libvulkan.so.1 libwayland-client.so.0 libxkbcommon.so.0 libfontconfig.so.1; do
   ldconfig -p | grep -q "$l " || { echo "missing: $l" >&2; exit 1; }
 done
 echo "fine: $(basename "$f") on $(. /etc/os-release; echo "$PRETTY_NAME")"

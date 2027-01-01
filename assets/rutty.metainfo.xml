@@ -7,7 +7,7 @@
   <project_license>BSD-3-Clause</project_license>
   <description>
     <p>rutty is a small terminal for Wayland, drawn by the graphics card. Nothing is drawn while nothing changes.</p>
-    <p>It comes with a viewer for pictures and video, rutty-view, and with the Zellij terminal multiplexer.</p>
+    <p>It comes with a viewer for pictures and video, rutty-view.</p>
   </description>
   <launchable type="desktop-id">rutty.desktop</launchable>
   <icon type="stock">rutty</icon>

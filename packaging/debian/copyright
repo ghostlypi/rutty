@@ -1,8 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: rutty
 Source: https://jit.ghostlypi.com/ghostlypi/rutty
-Comment: The bundled Zellij, in /usr/lib/rutty, has the MIT license, see
- LICENSE-zellij.md next to this file.
 
 Files: *
 Copyright: 2026, Parth Iyer

@@ -8,7 +8,7 @@
 #
 # SIGN: a "Developer ID Application" identity; without it the app is only signed for this Mac.
 # NOTARY: a profile saved with `xcrun notarytool store-credentials`, to have Apple notarize it.
-# ZELLIJ=0: leave Zellij out. JOBS: how many compilers to run at once. KEEP: what can be used again.
+# JOBS: how many compilers to run at once. KEEP: what can be used again.
 set -euo pipefail
 cd "$(dirname "$0")"
 root=$PWD
@@ -19,7 +19,7 @@ step() { echo "== $*"; }
 xcode-select -p > /dev/null 2>&1 || die "run: xcode-select --install"
 drivers=("$@")
 [ $# -gt 0 ] || drivers=(kosmickrisp moltenvk)
-zellij=${ZELLIJ:-1} sign=${SIGN:--} notary=${NOTARY:-}
+sign=${SIGN:--} notary=${NOTARY:-}
 [ -z "$notary" ] || [ "$sign" != - ] || die "NOTARY needs SIGN as well"
 archs=(arm64)
 for d in "${drivers[@]}"; do
@@ -29,9 +29,7 @@ for d in "${drivers[@]}"; do
     *) die "what is $d? kosmickrisp or moltenvk" ;;
   esac
 done
-parts=(term view)
-[ "$zellij" = 0 ] || parts+=(zellij)
-for p in "${parts[@]}"; do [ -e "$p/Cargo.toml" ] || die "run: git submodule update --init ${parts[*]}"; done
+for p in term view; do [ -e "$p/Cargo.toml" ] || die "run: git submodule update --init term view"; done
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 keep=${KEEP:-$root/target/packages}
@@ -40,43 +38,27 @@ export CARGO_HOME=$keep/cargo RUSTUP_HOME=$keep/rustup PATH=$keep/cargo/bin:$PAT
 export MACOSX_DEPLOYMENT_TARGET=12.0
 export RUSTFLAGS="--remap-path-prefix=$root=/usr/src/rutty --remap-path-prefix=$CARGO_HOME=/usr/src/cargo"
 RUST=1.100.1 # as in packaging/build.sh
-zellij_rust=
-[ "$zellij" = 0 ] || zellij_rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' zellij/rust-toolchain.toml)
 triple() { [ "$1" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-darwin; }
 
 step tools
 [ -x "$CARGO_HOME/bin/rustup" ] || curl -sSf https://sh.rustup.rs | sh -s -- -qy --no-modify-path --profile minimal --default-toolchain none
-for r in $RUST $zellij_rust; do
-  have=$(rustup target list --installed --toolchain "$r" 2> /dev/null || true)
-  for a in "${archs[@]}"; do
-    grep -qx "$(triple "$a")" <<< "$have" || rustup -q toolchain install --no-self-update --profile minimal --target "$(triple "$a")" "$r"
-  done
+have=$(rustup target list --installed --toolchain $RUST 2> /dev/null || true)
+for a in "${archs[@]}"; do
+  grep -qx "$(triple "$a")" <<< "$have" || rustup -q toolchain install --no-self-update --profile minimal --target "$(triple "$a")" $RUST
 done
 
-# One build for each program and processor, side by side.
-count=$((${#archs[@]} * (zellij == 0 ? 1 : 2)))
+# One build for each processor, side by side.
+count=${#archs[@]}
 jobs=$(((${JOBS:-$(sysctl -n hw.ncpu)} + count - 1) / count))
-build() { # program, processor
-  local t; t=$(triple "$2")
-  if [ "$1" = rutty ]; then
-    CARGO_TARGET_DIR=$keep/mac-$2 cargo "+$RUST" build --release --locked -j "$jobs" --target "$t"
-  else
-    # What its own `strip = true` makes of procedural macros does not load on macOS 27.
-    cd zellij && CARGO_PROFILE_RELEASE_STRIP=none CARGO_TARGET_DIR=$keep/mac-$2-zellij cargo "+$zellij_rust" build --release --locked -j "$jobs" --target "$t"
-  fi
-}
-pids=() names=()
+pids=()
 for a in "${archs[@]}"; do
-  for p in rutty zellij; do
-    [ "$p$zellij" != zellij0 ] || continue
-    step "$p for $a (log: $keep/mac-$a-$p.log)"
-    build $p "$a" > "$keep/mac-$a-$p.log" 2>&1 &
-    pids+=($!) names+=("mac-$a-$p")
-  done
+  step "rutty for $a (log: $keep/mac-$a-rutty.log)"
+  CARGO_TARGET_DIR=$keep/mac-$a cargo "+$RUST" build --release --locked -j "$jobs" --target "$(triple "$a")" > "$keep/mac-$a-rutty.log" 2>&1 &
+  pids+=($!)
 done
 failed=
 for i in "${!pids[@]}"; do
-  wait "${pids[i]}" || { failed=1; echo "== ${names[i]} FAILED"; tail -30 "$keep/${names[i]}.log"; }
+  wait "${pids[i]}" || { failed=1; echo "== ${archs[i]} FAILED"; tail -30 "$keep/mac-${archs[i]}-rutty.log"; }
 done
 [ -z "$failed" ] || exit 1
 
@@ -133,42 +115,32 @@ package() { # driver, oldest macOS, processors
   stage=$keep/mac-stage-$driver
   rm -rf "$stage"
   app=$stage/dmg/Rutty.app c=$stage/dmg/Rutty.app/Contents
-  mkdir -p "$c"/{MacOS,Helpers,Frameworks,Resources/licenses}
-  for p in MacOS/rutty MacOS/rutty-view Helpers/zellij; do
+  mkdir -p "$c"/{MacOS,Frameworks,Resources/licenses}
+  for p in rutty rutty-view; do
     from=()
-    for a in "${cpus[@]}"; do
-      if [ $p != Helpers/zellij ]; then
-        from+=("$keep/mac-$a/$(triple "$a")/release/$(basename $p)")
-      elif [ "$zellij" != 0 ]; then
-        from+=("$keep/mac-$a-zellij/$(triple "$a")/release/zellij")
-      fi
-    done
-    [ ${#from[@]} -gt 0 ] || continue
-    lipo -create "${from[@]}" -output "$c/$p"
-    strip -x "$c/$p" 2> /dev/null
+    for a in "${cpus[@]}"; do from+=("$keep/mac-$a/$(triple "$a")/release/$p"); done
+    lipo -create "${from[@]}" -output "$c/MacOS/$p"
+    strip -x "$c/MacOS/$p" 2> /dev/null
   done
   sed -e "s/@VERSION@/$version/g; s/@OLDEST@/$oldest/" packaging/mac/Info.plist > "$c/Info.plist"
   plutil -lint -s "$c/Info.plist"
   cp packaging/mac/rutty.icns "$c/Resources/"
   cp LICENSE "$c/Resources/licenses/rutty-LICENSE"
-  [ "$zellij" = 0 ] && rmdir "$c/Helpers" || cp zellij/LICENSE.md "$c/Resources/licenses/zellij-LICENSE.md"
   "$driver" "$c"
 
   # From the inside out.
   local how=(--force --sign "$sign")
   [ "$sign" = - ] || how+=(--options runtime --timestamp)
   codesign "${how[@]}" "$c"/Frameworks/*.dylib 2> /dev/null
-  for p in "$c"/Helpers/zellij "$c"/MacOS/rutty-view; do
-    [ ! -f "$p" ] || codesign "${how[@]}" --entitlements packaging/mac/entitlements.plist "$p" 2> /dev/null
+  for p in "$c/MacOS/rutty-view" "$app"; do
+    codesign "${how[@]}" --entitlements packaging/mac/entitlements.plist "$p" 2> /dev/null
   done
-  codesign "${how[@]}" --entitlements packaging/mac/entitlements.plist "$app" 2> /dev/null
   codesign --verify --deep --strict "$app"
 
   # It has to start, and everything it loads has to be in the app or part of macOS.
   "$c/MacOS/rutty" --version
   "$c/MacOS/rutty-view" --version > /dev/null
-  [ "$zellij" = 0 ] || "$c/Helpers/zellij" --version
-  if otool -L "$c"/MacOS/* "$c"/Frameworks/* "$c"/Helpers/* 2> /dev/null | grep '^[[:space:]]' | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/|@loader_path/|@rpath/)'; then
+  if otool -L "$c"/MacOS/* "$c"/Frameworks/* 2> /dev/null | grep '^[[:space:]]' | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/|@loader_path/|@rpath/)'; then
     die "needs something that is not in the app"
   fi
 

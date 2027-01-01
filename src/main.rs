@@ -8,7 +8,6 @@ mod fontconfig;
 #[cfg(target_os = "macos")]
 #[path = "coretext.rs"]
 mod fontconfig;
-mod goodbye;
 mod gpu;
 mod graphics;
 mod keys;
@@ -69,16 +68,10 @@ const USAGE: &str = "Usage: rutty [options] [-e command [args...]]
 
 const BLINK: Duration = Duration::from_millis(530);
 
-enum Event {
-    Term(TermEvent),
-    /// The machine is about to power off or reboot.
-    Leaving,
-}
-
 /// Forwards terminal events to the window thread; wakeups collapse into one until drawn.
 #[derive(Clone)]
 struct Proxy {
-    tx: EventLoopProxy<Event>,
+    tx: EventLoopProxy<TermEvent>,
     pending: Arc<AtomicBool>,
     graphics: graphics::Shared,
 }
@@ -95,7 +88,7 @@ impl Listener for Proxy {
             _ => false,
         };
         if !ours {
-            let _ = self.tx.send_event(Event::Term(event));
+            let _ = self.tx.send_event(event);
         }
     }
 }
@@ -192,7 +185,6 @@ struct App {
     /// Where the desktop thinks the cursor is, for the list of suggestions.
     ime_at: Option<[i32; 2]>,
     ime_on: bool,
-    published: Option<flow::Published>,
     cfg: Config,
     opts: Options,
     proxy: Proxy,
@@ -216,8 +208,6 @@ struct App {
     stats: Stats,
     bench: Option<Bench>,
     error: Option<String>,
-    /// Set at shutdown: keep the window up past the shell's exit, but not beyond this.
-    leaving: Option<Instant>,
     /// When the shell started, unless the command came from -e. If it ends at once the window
     /// stays, or nobody could read why.
     shell_started: Option<Instant>,
@@ -294,7 +284,7 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     mac::prepare();
-    let event_loop = match EventLoop::<Event>::with_user_event().build() {
+    let event_loop = match EventLoop::<TermEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => fail(&format!("cannot connect to the desktop: {e}")),
     };
@@ -316,7 +306,6 @@ fn main() {
 
     let proxy = Proxy { tx: event_loop.create_proxy(), pending: Arc::default(), graphics: graphics::Graphics::new() };
     let mut app = App {
-        published: flow::Published::new(),
         bench: opts.bench.then(Bench::default),
         points: cfg.size,
         initial_grid: cfg.columns > 0 && cfg.lines > 0,
@@ -338,7 +327,6 @@ fn main() {
         started,
         stats: Stats::default(),
         error: None,
-        leaving: None,
         shell_started: None,
         ended: false,
         flow: Flow::new(),
@@ -463,17 +451,8 @@ impl App {
         if let Some(f) = self.cfg.file.take() {
             env.insert("RUTTY_CONFIG".into(), f); // for rutty-view
         }
-        env.insert("RUTTY_OUTPUT".into(), self.cfg.output.name().into()); // for the bundled Zellij
-        env.insert("RUTTY_SCROLLBACK".into(), format!("{} {} {}", self.cfg.history, self.cfg.commands, self.cfg.memory)); // too
-        if let Some(p) = &mut self.published {
-            p.set(self.cfg.fps, refresh_rate(&window));
-            env.extend(p.path().map(|p| ("RUTTY_FPS_FILE".to_owned(), p.to_owned())));
-        }
-        if let Some(dir) = bundled_zellij() {
-            env.extend(prefer_zellij(&dir, &std::env::var("PATH").unwrap_or_default()));
-        }
         if let Some(dir) = viewer() {
-            let path = env.remove("PATH").or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
+            let path = std::env::var("PATH").unwrap_or_default();
             env.insert("PATH".into(), format!("{path}:{dir}"));
         }
         let command = Command { program: prog, args, dir: self.opts.dir.take(), env: env.into_iter().collect() };
@@ -487,7 +466,7 @@ impl App {
             g.background = [red, green, blue];
         }
         let tx = self.proxy.tx.clone();
-        let reply = Box::new(move |s| drop(tx.send_event(Event::Term(TermEvent::Reply(s)))));
+        let reply = Box::new(move |s| drop(tx.send_event(TermEvent::Reply(s))));
         let flow = self.flow.clone();
         let tap = Tapped { flow: flow.clone(), filter: graphics::Filter::new(file, flow, self.proxy.graphics.clone(), reply) };
         let pty = rutty_term::run(child, tap, term.clone(), self.proxy.clone()).map_err(|e| e.to_string())?;
@@ -507,8 +486,6 @@ impl App {
         }
         let screen = Screen::new((fonts.m.w, fonts.m.h));
         let last = Params::default();
-        let tx = self.proxy.tx.clone();
-        goodbye::watch(move || drop(tx.send_event(Event::Leaving)));
         self.win = Some(Win { gpu, clipboard, answering: Default::default(), window, term, pty, pty_file, fonts, screen, pictures: Pictures::default(), size, last, resized: false });
         Ok(())
     }
@@ -688,9 +665,6 @@ impl App {
         let now = Instant::now();
         let bytes = self.flow.bytes.load(Ordering::Relaxed);
         let hz = refresh_rate(&w.window);
-        if let Some(p) = &mut self.published {
-            p.set(self.cfg.fps, hz);
-        }
         let (interval, _) = self.cfg.fps.interval(hz);
         let mut at = self.last_draw + Duration::from_secs_f32(interval);
         let screenful = (w.size.cols * w.size.lines) as u64;
@@ -724,21 +698,6 @@ impl App {
 
     /// None for the next mode.
     fn set_mode(&mut self, mode: Option<Mode>) {
-        // In Zellij the scrollback is Zellij's, so the mode is too, one for each pane. Ours
-        // understands these keys, which no keyboard sends: all four modifiers and a letter.
-        let ours = bundled_zellij().and_then(|d| std::fs::canonicalize(d + "/zellij").ok());
-        let front = self.win.as_ref().and_then(|w| goodbye::zellij(&w.pty_file));
-        if let (Some(ours), Some(pid)) = (ours, front)
-            && goodbye::exe(pid).is_some_and(|exe| exe == ours)
-        {
-            let key = match mode {
-                None => 'm',
-                Some(Mode::Live) => 'v',
-                Some(Mode::Jump) => 'j',
-                Some(Mode::Log) => 'l',
-            };
-            return self.write(format!("\x1b[{};16u", key as u32).into_bytes());
-        }
         self.cfg.output = mode.unwrap_or(self.cfg.output.next());
         self.flow.log.store(self.cfg.output == Mode::Log, Ordering::Release);
         self.update_flow();
@@ -1137,29 +1096,10 @@ fn open_url(url: &str) {
     }
 }
 
-/// Directory of the Zellij that ships with rutty: `lib/rutty` when installed (`Helpers` in the Mac app), else the
-/// source tree's `bundle`, filled by bundle-zellij.sh.
-fn bundled_zellij() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let installed = exe.parent()?.parent()?.join(if cfg!(target_os = "macos") { "Helpers" } else { "lib/rutty" });
-    let dirs = [installed, concat!(env!("CARGO_MANIFEST_DIR"), "/bundle").into()];
-    dirs.into_iter().find(|d| d.join("zellij").is_file())?.into_os_string().into_string().ok()
-}
-
 /// Directory of rutty-view, which is installed next to rutty.
 fn viewer() -> Option<String> {
     let dir = std::env::current_exe().ok()?.parent()?.to_owned();
     dir.join("rutty-view").is_file().then(|| dir.into_os_string().into_string().ok())?
-}
-
-/// Environment that makes `zellij` mean the one in `dir`. Shell start-up files often put
-/// their own directories first in PATH, so bash also gets a function, which beats PATH.
-fn prefer_zellij(dir: &str, path: &str) -> [(String, String); 2] {
-    let quoted = format!("'{}'", format!("{dir}/zellij").replace('\'', "'\\''"));
-    [
-        ("PATH".into(), format!("{dir}:{path}")),
-        ("BASH_FUNC_zellij%%".into(), format!("() {{ {quoted} \"$@\"; }}")),
-    ]
 }
 
 fn refresh_rate(w: &Window) -> f32 {
@@ -1179,7 +1119,7 @@ fn window_size(s: Size, f: &Fonts) -> [u16; 4] {
     [s.cols as u16, s.lines as u16, f.m.w as u16, f.m.h as u16]
 }
 
-impl ApplicationHandler<Event> for App {
+impl ApplicationHandler<TermEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.win.is_none() {
             if let Err(e) = self.create(el) {
@@ -1194,9 +1134,6 @@ impl ApplicationHandler<Event> for App {
             let now = Instant::now();
             // The screenshot and the benchmark start from a redraw.
             let mut redraw = self.opts.shot.is_some() || self.bench.is_some();
-            if self.leaving.is_some_and(|t| t <= now) {
-                self.error.get_or_insert_default(); // still here: exit cleanly
-            }
             if self.blink_at.is_some_and(|t| t <= now) {
                 (self.blink_on, self.blink_at) = (!self.blink_on, Some(now + BLINK));
                 redraw = true;
@@ -1221,21 +1158,14 @@ impl ApplicationHandler<Event> for App {
         }
         let shot = self.opts.shot.as_ref().map(|s| (self.started + s.1).max(Instant::now() + Duration::from_millis(1)));
         let bench = self.bench.is_some().then(|| self.started + Duration::from_secs(1)).filter(|t| *t > Instant::now());
-        el.set_control_flow(match [self.blink_at, shot, self.leaving, bench, self.due, self.notice].into_iter().flatten().min() {
+        el.set_control_flow(match [self.blink_at, shot, bench, self.due, self.notice].into_iter().flatten().min() {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });
     }
 
-    fn user_event(&mut self, el: &ActiveEventLoop, ev: Event) {
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: TermEvent) {
         let Some(w) = &self.win else { return };
-        let ev = match ev {
-            Event::Term(ev) => ev,
-            Event::Leaving => {
-                self.leaving = Some(Instant::now() + Duration::from_secs(5));
-                return goodbye::dismiss_zellij(&w.pty_file);
-            }
-        };
         match ev {
             TermEvent::Wakeup => self.output(),
             TermEvent::CursorStyle => {
@@ -1256,7 +1186,7 @@ impl ApplicationHandler<Event> for App {
                     drop(c);
                     answering.store(false, Ordering::Release);
                     let text = base64::engine::general_purpose::STANDARD.encode(text);
-                    drop(tx.send_event(Event::Term(TermEvent::Reply(format!("\x1b]{prefix}{text}{end}")))));
+                    drop(tx.send_event(TermEvent::Reply(format!("\x1b]{prefix}{text}{end}"))));
                 });
             }
             TermEvent::Color { index, prefix, end } => {
@@ -1275,14 +1205,14 @@ impl ApplicationHandler<Event> for App {
             TermEvent::Bell if !self.focused => w.window.request_user_attention(Some(winit::window::UserAttentionType::Informational)),
             // The rest of the output is still being read; Exit follows.
             TermEvent::ChildExit(_) if self.shell_started.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) => {
-                self.ended = self.leaving.is_none();
+                self.ended = true;
             }
             TermEvent::Exit if self.ended => {
                 let note = b"\r\n\x1b[0;7m The shell ended right away. Press any key to close. \x1b[0m\x1b[?25l";
                 Parser::new().advance(&mut *w.term.lock(), note);
                 w.window.request_redraw();
             }
-            TermEvent::Exit | TermEvent::ChildExit(_) if self.leaving.is_none() => el.exit(),
+            TermEvent::Exit | TermEvent::ChildExit(_) => el.exit(),
             _ => {}
         }
     }
@@ -1369,29 +1299,6 @@ impl ApplicationHandler<Event> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bash_prefers_the_bundled_zellij() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("rutty-test-{}", std::process::id()));
-        let make = |name: &str| {
-            let d = root.join(name);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("zellij"), format!("#!/bin/sh\necho {name}: \"$@\"\n").replace("it's", "bundled")).unwrap();
-            std::fs::set_permissions(d.join("zellij"), PermissionsExt::from_mode(0o755)).unwrap();
-            d.into_os_string().into_string().unwrap()
-        };
-        let (ours, other) = (make("it's ours"), make("other"));
-        let run = |script: &str| {
-            let mut c = std::process::Command::new("/bin/bash");
-            c.args(["--norc", "-c", script]).envs(prefer_zellij(&ours, "/usr/bin:/bin"));
-            String::from_utf8(c.output().unwrap().stdout).unwrap()
-        };
-        assert_eq!(run("zellij a 'b c'"), "bundled ours: a b c\n");
-        assert_eq!(run(&format!("PATH={other}:$PATH; zellij x")), "bundled ours: x\n");
-        assert_eq!(run("env zellij x"), "bundled ours: x\n"); // PATH alone, for other shells
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     #[test]
     fn finds_urls() {

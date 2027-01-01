@@ -3,7 +3,7 @@
 # The first time takes a while; target/packages keeps what can be used again.
 set -eu
 cd "$(dirname "$0")"
-[ -e term/Cargo.toml ] && [ -e view/Cargo.toml ] && [ -e zellij/Cargo.toml ] || { echo "run: git submodule update --init" >&2; exit 1; }
+[ -e term/Cargo.toml ] && [ -e view/Cargo.toml ] || { echo "run: git submodule update --init" >&2; exit 1; }
 [ $# -gt 0 ] || set -- amd64 arm64 riscv64
 mkdir -p dist target/packages
 for arch; do

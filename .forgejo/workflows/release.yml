@@ -1,6 +1,6 @@
 # The packages for every kind of processor. A tag such as v0.1.7 makes a release of them; started by
 # hand it only builds, to see whether it would work.
-# REPOS_TOKEN: as in ci.yml, and it must be able to read the repository zellij too.
+# REPOS_TOKEN: as in ci.yml.
 name: Packages
 on:
   push:

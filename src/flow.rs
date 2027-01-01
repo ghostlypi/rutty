@@ -53,16 +53,6 @@ impl Rate {
         }
     }
 
-    /// For the bundled Zellij, which has the other half of this in its pace.rs.
-    fn describe(self, hz: f32) -> String {
-        match self {
-            Rate::Refresh(n) if n == 1.0 => format!("{hz} display"),
-            Rate::Refresh(n) => format!("{} cap", n * hz),
-            Rate::Fps(f) => format!("{f} cap"),
-            Rate::Uncapped => "0 display".into(),
-        }
-    }
-
     /// Seconds between frames, and whether that outruns the display.
     pub fn interval(self, hz: f32) -> (f32, bool) {
         match self {
@@ -72,57 +62,6 @@ impl Rate {
             Rate::Fps(f) => (1.0 / f, f > hz),
             Rate::Uncapped => (0.0, true),
         }
-    }
-}
-
-fn alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only asks.
-    let gone = || unsafe { libc::kill(pid as i32, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-    pid as i32 > 0 && !gone()
-}
-
-/// The rate in use, in a file for the bundled Zellij to follow, whichever window it is in.
-pub struct Published {
-    path: std::path::PathBuf,
-    last: String,
-}
-
-impl Published {
-    pub fn new() -> Option<Published> {
-        let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
-            Some(d) => std::path::PathBuf::from(d),
-            None if cfg!(target_os = "macos") => std::env::temp_dir(), // private to the user there
-            None => return None,
-        };
-        // Left behind by windows that were killed.
-        for e in std::fs::read_dir(&dir).ok()?.flatten() {
-            let name = e.file_name();
-            let pid = name.to_str().and_then(|n| n.strip_prefix("rutty-")?.strip_suffix(".fps")?.parse::<u32>().ok());
-            if pid.is_some_and(|p| !alive(p)) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-        Some(Published { path: dir.join(format!("rutty-{}.fps", std::process::id())), last: String::new() })
-    }
-
-    pub fn path(&self) -> Option<&str> {
-        self.path.to_str()
-    }
-
-    pub fn set(&mut self, rate: Rate, hz: f32) {
-        let text = rate.describe(hz);
-        if text != self.last {
-            // Written aside first, so that nobody reads half of it.
-            let new = self.path.with_extension("new");
-            let _ = std::fs::write(&new, &text).and_then(|()| std::fs::rename(&new, &self.path));
-            self.last = text;
-        }
-    }
-}
-
-impl Drop for Published {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -238,8 +177,6 @@ mod tests {
     fn rates() {
         assert_eq!(Rate::parse("vsync"), Some(Rate::Refresh(1.0)));
         assert_eq!(Rate::parse("2x").unwrap().interval(100.0), (0.005, true));
-        let says = |s: &str| Rate::parse(s).unwrap().describe(60.0);
-        assert_eq!(["vsync", "2x", "30", "uncapped"].map(says), ["60 display", "120 cap", "30 cap", "0 display"]);
         assert_eq!(Rate::parse("50").unwrap().interval(100.0), (0.02, false));
         assert_eq!(Rate::parse("uncapped").unwrap().interval(60.0), (0.0, true));
         assert!(["", "x", "0", "-3", "nan", "fast"].iter().all(|s| Rate::parse(s).is_none()));

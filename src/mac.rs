@@ -108,16 +108,6 @@ pub fn contents() -> Option<PathBuf> {
     dir.join("Info.plist").is_file().then(|| dir.to_owned())
 }
 
-/// The program file of a process.
-pub fn exe_of(pid: i32) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    let mut b = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: writes at most the length given.
-    let n = unsafe { libc::proc_pidpath(pid, b.as_mut_ptr().cast(), b.len() as u32) };
-    b.truncate(usize::try_from(n).ok().filter(|n| *n > 0)?);
-    Some(std::ffi::OsString::from_vec(b).into())
-}
-
 pub fn new_window() {
     let started = match contents().as_deref().and_then(|c| c.parent()) {
         Some(app) => std::process::Command::new("/usr/bin/open").arg("-na").arg(app).spawn(),

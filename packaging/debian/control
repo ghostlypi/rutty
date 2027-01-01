@@ -7,9 +7,8 @@ Section: x11
 Priority: optional
 Homepage: https://jit.ghostlypi.com/ghostlypi/rutty
 Provides: x-terminal-emulator
-Depends: libc6 (>= @GLIBC@), libgcc-s1, libvulkan1, libwayland-client0, libxkbcommon0, libfontconfig1, libsystemd0, hicolor-icon-theme
+Depends: libc6 (>= @GLIBC@), libgcc-s1, libvulkan1, libwayland-client0, libxkbcommon0, libfontconfig1, hicolor-icon-theme
 Recommends: mesa-vulkan-drivers | vulkan-icd, fonts-dejavu-core | fonts-noto-mono, fonts-noto-color-emoji, xdg-utils, ffmpeg, libpulse0
 Description: Fast Vulkan terminal for Wayland
  rutty is a small terminal for Wayland, drawn by the graphics card. It comes
- with rutty-view, a viewer for pictures and video, and a patched Zellij that is
- only used inside rutty.
+ with rutty-view, a viewer for pictures and video.

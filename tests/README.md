@@ -1,8 +1,7 @@
 # Tests
 
 `./ci.sh` in the project's folder runs all of them, `term/ci.sh` those of the emulator alone. `MEASURE=1 ./ci.sh` also measures.
-JitHub runs `./ci.sh` for every push (`.forgejo/workflows/ci.yml`), without the Zellij test, since
-building Zellij takes too long there.
+JitHub runs `./ci.sh` for every push (`.forgejo/workflows/ci.yml`).
 
 | | What | Where |
 | --- | --- | --- |
@@ -11,8 +10,8 @@ building Zellij takes too long there.
 | window | rutty itself: real keys and mouse, exact pixels | `tests/window/run.py` |
 | measure | speed, memory, start, idling, 4K video | `tests/window/run.py --measure` |
 
-The window tests open rutty on a hidden GNOME screen of their own, with their own settings, home
-and Zellij sessions; nothing shows up and no running rutty is touched. They need `mutter`,
+The window tests open rutty on a hidden GNOME screen of their own, with their own settings and home;
+nothing shows up and no running rutty is touched. They need `mutter`,
 `pipewire`, `python3-gobject` and, for one of them, `vulkan-validation-layers`. A graphics card is
 not needed.
 

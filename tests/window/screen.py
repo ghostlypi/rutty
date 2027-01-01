@@ -22,8 +22,8 @@ class Screen:
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("ZELLIJ", "WAYLAND_", "DISPLAY", "RUTTY"))}
         home = {f"XDG_{k}_HOME": f"{self.dir}/{k.lower()}" for k in ("CONFIG", "CACHE", "DATA", "STATE")}
         # Nobody's own settings, shell greeting or sessions.
-        self.env.update(home, HOME=self.dir, SHELL="/bin/sh", WAYLAND_DISPLAY=os.path.basename(self.dir), ZELLIJ_SOCKET_DIR=self.dir + "/z")
-        for d in [*home.values(), self.dir + "/z"]:
+        self.env.update(home, HOME=self.dir, SHELL="/bin/sh", WAYLAND_DISPLAY=os.path.basename(self.dir))
+        for d in home.values():
             os.mkdir(d)
         bus = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env, text=True)
         self.children.append(bus)
