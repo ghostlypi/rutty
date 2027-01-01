@@ -54,6 +54,83 @@ def same(got, want, what=""):
     assert got == want, f"{what}: got {got!r}, want {want!r}"
 
 
+# A shell that shows which one it is: the first pane has colour 1, the next one 2, and so on. It writes down its
+# keys, its size and its process, and says when it is asked to.
+PANE = """#!/usr/bin/python3 -I
+import os, sys, tty, signal, fcntl
+d = %r
+for n in range(1, 99):
+    try: os.close(os.open(f"{d}/pane{n}", os.O_CREAT | os.O_EXCL)); break
+    except FileExistsError: pass
+def paint(*_):
+    w, h = os.get_terminal_size(0)
+    open(f"{d}/size{n}", "w").write(f"{w}x{h}")
+    os.write(1, b"\\x1b[?25l\\x1b[48;2;%%d;0;99m\\x1b[2J" %% n)
+open(f"{d}/pid{n}", "w").write(str(os.getpid()))
+tty.setraw(0); signal.signal(signal.SIGWINCH, paint); paint()
+f = open(f"{d}/keys{n}", "wb", 0)
+while True:
+    k = os.read(0, 999)
+    if k == b"q" or not k: break
+    f.write(k)
+"""
+
+
+class Panes:
+    """A screen whose shells are like that, and what one wants to know of them."""
+    def __init__(self, s):
+        self.s = s
+        s.env["SHELL"] = s.write("pane.sh", PANE % s.dir)
+        os.chmod(s.env["SHELL"], 0o755)
+
+    def keys(self, n):
+        time.sleep(0.15)
+        return read(self.s.path(f"keys{n}"))
+
+    def size(self, n):
+        time.sleep(0.3)
+        return read(self.s.path(f"size{n}")).decode()
+
+    def alive(self, n):
+        pid = read(self.s.path(f"pid{n}"))
+        return bool(pid) and read(f"/proc/{pid.decode()}/stat").rpartition(b") ")[2][:1] not in (b"", b"Z")
+
+    def wait(self, n):
+        until(lambda: read(self.s.path(f"size{n}")), 5, f"pane {n}")
+        time.sleep(0.15)
+
+
+def aim(s):
+    """Where a cell of the first window is on the screen, as a function of column and line."""
+    log = s.path("aim")
+    p = s.rutty(*python(KEYLOG % (b"\x1b[?1003h\x1b[?1006h\x1b[14t", log)))
+    settled(log)
+    until(lambda: b"t" in read(log), 3, "its size")
+    h, w = map(int, re.search(rb"\[4;(\d+);(\d+)t", read(log)).groups())
+    cw, ch = w // 100, h // 30
+
+    def edge(move, which, size):
+        last = None
+        for d in range(size + 2):
+            s.move(*move(d))
+            time.sleep(0.03)
+            at = int(read(log).decode().rpartition("\x1b[<")[2].rstrip("Mm").split(";")[which])
+            if last is not None and at != last:
+                return d, at - 1
+            last = at
+        raise AssertionError("the mouse does not get there")
+    (x, col), (y, line) = edge(lambda d: (900 + d, 600), 1, cw), edge(lambda d: (900, 600 + d), 2, ch)
+    p.kill(), p.wait()
+    time.sleep(0.2)
+    return lambda c, l: (900 + x + (c - col) * cw, 600 + y + (l - line) * ch)
+
+
+def panes(picture, *cells):
+    """Which pane is at these lines and columns. 0: none of them."""
+    at = [picture.cell(l, c) for l, c in cells]
+    return [c[0] if c[1:] == (0, 99) else 0 for c in at]
+
+
 # Drawing.
 
 
@@ -416,6 +493,101 @@ def jump_mode_skips_frames(s):
 
 
 @test
+def auto_mode_makes_way_for_others(s):
+    """A build's output, with programs waiting for a processor and then not: how often it is drawn, and that
+    who types does not wait."""
+    code = f"""import sys,time
+for i in range(1000): print('line',i,flush=True); time.sleep(.002)
+print('END',flush=True); time.sleep(1); open({s.path('done')!r},'w'); input(); open({s.path('typed')!r},'w'); time.sleep(60)"""
+    drawn = {}
+    for mode, busy in (("auto", False), ("live", True), ("auto", True)):
+        s.busy = busy
+        s.rutty("--output", mode, *python(code), debug=True)
+        until(lambda: frames(s.path("rutty.log")), 5, "a frame")
+        before = frames(s.path("rutty.log"))
+        until(lambda: os.path.exists(s.path("done")), 20, "the end of the output")
+        drawn[mode, busy] = frames(s.path("rutty.log")) - before
+        before = frames(s.path("rutty.log"))
+        s.key("x")
+        time.sleep(0.15)
+        assert frames(s.path("rutty.log")) > before, "a key shows at once"
+        s.key("Return")
+        until(lambda: os.path.exists(s.path("typed")), 5, "the key")
+        os.remove(s.path("done"))
+        os.remove(s.path("typed"))
+        s.children.pop().kill()
+    # Two and a half seconds of it, and the first quarter second in which rutty has yet to notice.
+    slow = drawn.pop(("auto", True))
+    assert slow <= 60 and min(drawn.values()) > 90, f"frames drawn: {slow}, otherwise {drawn}"
+
+
+@test
+def a_tire_rolls_while_output_is_held_back(s):
+    text = ["-e", "sh", "-c", "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); sleep .01; done; printf '\\033[?25l'; sleep 60"]
+    s.busy = True
+    rolling, later, end = (s.picture(*text, after=t) for t in (1500, 1800, 3800))
+    off = s.picture(*text, after=1500, config='[output]\ntire = "off"')
+    s.busy = False
+    usual = s.picture(*text, after=3800)
+    corner = lambda p: b"".join(p.pixels(r, 86, 14) for r in range(3))
+    red = lambda p: corner(p).count(bytes((0xC0, 0x5F, 0x52)))
+    assert red(rolling) > 50 and red(later) > 50 and corner(rolling) != corner(later), f"a tire: {red(rolling)}, {red(later)}"
+    same((red(off), red(end)), (0, 0), "no tire")
+    same(end.b, usual.b, "the picture at the end")
+
+
+@test
+def jumps_between_errors_while_output_goes_on(s):
+    """To the last one, then the one before: the text stays there although more comes all the time."""
+    code = """import time
+for i in range(9999): print('src/a.c:%d:1: error: no' % i if i in (50, 90) else 'line %d' % i, flush=True); time.sleep(.005)"""
+    back = (0x18, 0x18, 0x18)
+
+    def show(after, *keys):
+        p = s.picture("--output", "auto", *python(code), after=after, do=lambda: [s.key(CTRL, SHIFT, k) for k in keys])
+        return p, [p.cell(r, 60) for r in range(30)]
+    (one, rows), (later, _), (two, rows2) = show(2200, "Up"), show(3400, "Up"), show(2200, "Up", "Up")
+    same(one.b == later.b, True, "the same picture a second later")
+    same([r for r in range(30) if rows[r] != back], [10], f"the error, in its own color {rows[10]}")
+    same([r for r in range(30) if rows2[r] != back], [10], "the one before")
+    assert one.pixels(10, 8, 2) != two.pixels(10, 8, 2), "another line"
+    assert one.pixels(0, 90, 10) != two.pixels(0, 90, 10) and not one.blank(0, 90, 10), "which one it is"
+    # With the mouse: on the left arrow twice.
+    log = s.path("keys")
+    s.rutty(*python(KEYLOG % (b"\x1b[?1000h\x1b[?1006h", log)))
+    settled(log)
+    s.drag((900, 600), (900, 600))
+    until(lambda: b"m" in read(log), 3, "a click")
+    col, line = map(int, read(log).decode().split("M")[0].split(";")[1:])
+    s.children.pop().kill()
+    left = (900 + (92 - col) * one.cw, 600 - (line - 1) * one.ch)
+    p = s.picture(*python(code), after=2200, do=lambda: [s.drag(left, left) for _ in range(2)])
+    same(p.b == two.b, True, "the same as with keys")
+    off = s.picture(*python(code), after=2200, do=lambda: s.key(CTRL, SHIFT, "Up"), config="[errors]\nhighlight = false\narrows = false")
+    same((off.cell(10, 60), off.blank(0, 90, 10)), (back, True), "only the jump")
+    same(off.pixels(10, 0, 4) == off.pixels(9, 0, 4), False, "the error is there all the same")
+
+
+@test
+def jumps_between_commands(s):
+    """As a shell marks them. The second one failed, which makes its first line an error."""
+    code = r"""import time
+for i, status in enumerate((0, 3, 0)):
+    print('\x1b]133;A\a$ \x1b]133;B\acommand %d\n\x1b]133;C\a' % i + 'text\n' * 50 + '\x1b]133;D;%d\a' % status, end='')
+time.sleep(9)"""
+    back = (0x18, 0x18, 0x18)
+
+    def show(*keys):
+        return s.picture(*python(code), after=1700, do=lambda: [s.key(CTRL, SHIFT, k) for k in keys])
+    last, failed, again, error = show("PageUp"), show("PageUp", "PageUp"), show("PageUp", "PageUp", "PageUp", "PageDown"), show("Up")
+    same([p.cell(0, 40) == back for p in (last, failed)], [True, False], "only the one that failed is red")
+    assert last.pixels(0, 0, 11) != last.pixels(1, 0, 11), "the command is at the top"
+    same(failed.b == again.b, True, "there and back")
+    same([r for r in range(30) if error.cell(r, 40) != back], [10], "an error to go to")
+    assert not error.blank(0, 90, 10), "and it is counted"
+
+
+@test
 def a_shell_that_fails_says_so(s):
     p = s.rutty(config='[terminal.shell]\nprogram = "/bin/false"')
     time.sleep(1.5)
@@ -580,6 +752,342 @@ def main():
         open(best_file, "w").write(json.dumps(best, indent=1))
     print(f"{len(chosen) - failed - skipped} of {len(chosen) - skipped} fine")
     sys.exit(failed > 0)
+
+# Panes and tabs.
+
+
+@test
+def panes_split_by_key(s):
+    t, got = Panes(s), {}
+
+    def do():
+        t.wait(1)
+        s.key(CTRL, "p"), s.type("r"), t.wait(2)
+        s.type("b")
+        s.key(CTRL, "p"), s.type("d"), t.wait(3)
+        s.type("c")
+        s.key(ALT, "Left"), s.type("a")
+        s.key(ALT, "Right"), s.key(ALT, "Up"), s.type("b")
+        got.update({n: (t.keys(n), t.size(n)) for n in (1, 2, 3)})
+
+    p = s.picture(after=5500, do=do)
+    same(got, {1: (b"a", "50x30"), 2: (b"bb", "49x15"), 3: (b"c", "49x14")}, "keys and sizes")
+    same(panes(p, (5, 10), (5, 50), (5, 70), (15, 70), (25, 70), (29, 99), (29, 49)), [1, 0, 2, 0, 3, 3, 1], "panes")
+    assert not p.blank(5, 50) and not p.blank(15, 70), "lines between them"
+
+
+@test
+def panes_split_by_mouse(s):
+    at = aim(s)
+    t, got = Panes(s), {}
+
+    def menu(x, y, line):
+        s.click(*at(x, y), RIGHT)
+        s.click(*at(x + 3, int(y) + 1.5 + line))
+
+    def do():
+        t.wait(1)
+        menu(10.5, 2.5, 2), t.wait(2)  # Paste, a line, Split right
+        s.drag(at(50.5, 5), at(40, 5), at(30.5, 5))
+        s.click(*at(10, 9)), s.type("a")
+        s.click(*at(60, 9)), s.type("b")
+        got.update({n: (t.keys(n), t.size(n)) for n in (1, 2)})
+        menu(60.5, 2.5, 3), t.wait(3)
+        menu(60.5, 20.5, 12 + 3)
+
+    p = s.picture(after=6500, do=do)
+    same(got, {1: (b"a", "30x30"), 2: (b"b", "69x30")}, "keys and sizes")
+    same(panes(p, (5, 29), (5, 30), (5, 31), (25, 50)), [1, 0, 2, 3], "panes")
+
+
+@test
+def tabs_by_key_and_mouse(s):
+    at = aim(s)
+    t, got = Panes(s), {}
+
+    def do():
+        t.wait(1)
+        s.key(CTRL, "t"), s.type("n"), t.wait(2)
+        s.type("b")
+        s.click(*at(3, 0.5)), s.type("a")          # the first tab
+        s.click(*at(23.5, 0.5)), t.wait(3)          # the plus
+        s.type("c")
+        s.key(CTRL, "t"), s.type("1"), s.type("a")
+        s.key(CTRL, "t"), s.key("Tab"), s.type("c")
+        s.key(ALT, "Left"), s.type("a")
+        s.drag(at(3, 0.5), at(10, 0.5), at(16, 0.5))
+        s.key(ALT, "Left"), s.type("c")
+        got.update({n: (t.keys(n), t.size(n)) for n in (1, 2, 3)})
+        s.click(*at(3, 0.5), times=2), s.type("hi there\n")
+
+    p = s.picture(after=7000, do=do)
+    same({n: v[0] for n, v in got.items()}, {1: b"aaa", 2: b"b", 3: b"ccc"}, "keys")
+    same(got[3][1], "100x29", "a row for the tabs")
+    same(panes(p, (0, 5), (1, 5), (29, 99)), [0, 3, 3], "panes")
+    assert not p.blank(0, 3, 8), "its name"
+
+
+@test
+def floating_panes(s):
+    at = aim(s)
+    t, got = Panes(s), {}
+
+    def do():
+        t.wait(1)
+        s.key(ALT, "f"), t.wait(2)  # from column 20 and row 4 or 5, 60 by 18
+        s.type("b")
+        s.drag(at(40, 5.5), at(35, 3), at(30, 1.5))
+        s.drag(at(69.5, 18.5), at(60, 15), at(59.5, 13.5))
+        got[2] = t.keys(2), t.size(2)
+        s.key(ALT, "f"), s.type("a")
+        got[1] = t.keys(1), t.size(1)
+        s.key(ALT, "f")
+        s.click(*at(80, 25)), s.type("a")
+        got[3] = t.keys(1)
+
+    p = s.picture(after=6000, do=do)
+    same(got, {1: (b"a", "100x30"), 2: (b"b", "48x11"), 3: b"aa"}, "keys and sizes")
+    same(panes(p, (0, 50), (1, 50), (2, 11), (7, 58), (12, 58), (13, 30), (7, 62), (7, 5)), [1, 0, 2, 2, 2, 0, 1, 1], "panes")
+
+
+@test
+def panes_zoom_close_and_move(s):
+    t, got = Panes(s), {}
+
+    def do():
+        t.wait(1)
+        s.key(CTRL, "p"), s.type("r"), t.wait(2)
+        s.key(CTRL, "p"), s.type("f")
+        got["zoomed"] = t.size(2)
+        s.key(CTRL, "p"), s.type("f")
+        s.key(CTRL, "h"), s.type("h"), s.key("Escape")      # to the left
+        s.key(CTRL, "n"), s.type("ll"), s.key("Escape")     # ten wider
+        got["wider"] = t.size(2)
+        s.key(CTRL, "p"), s.type("r"), t.wait(3)
+        s.type("q")                                         # ends by itself
+        time.sleep(0.3)
+        s.key(CTRL, "p"), s.type("px")
+        time.sleep(0.5)
+        got["left"] = [t.alive(n) for n in (1, 2, 3)]
+
+    p = s.picture(after=6000, do=do)
+    same(got["zoomed"], "100x30", "zoomed")
+    same(got["wider"], "60x30", "wider")
+    same(sorted(got["left"]), [False, False, True], "one is left")
+    n = got["left"].index(True) + 1
+    same(panes(p, (0, 0), (15, 50), (29, 99)), [n] * 3, "it has all of the window")
+
+
+@test
+def the_last_shell_ends_the_window(s):
+    t = Panes(s)
+    p = s.rutty()
+    t.wait(1)
+    time.sleep(0.7)
+    s.key(CTRL, "t"), s.type("n"), t.wait(2)
+    s.type("q")
+    time.sleep(0.4)
+    assert p.poll() is None and t.alive(1)
+    s.type("q")
+    same(p.wait(5), 0, "exit")
+
+
+@test
+def output_in_panes_at_once(s):
+    """Each of three panes gets a lot at once, and all of it arrives in order."""
+    sh = s.write("many.sh", "#!/bin/sh\nseq 1 200000\nprintf 'end '\nexec sleep 60\n")
+    os.chmod(sh, 0o755)
+    s.env["SHELL"] = sh
+
+    def do():
+        s.key(CTRL, "p"), s.type("r")
+        time.sleep(0.1)
+        s.key(CTRL, "p"), s.type("d")
+
+    p = s.picture(after=5000, do=do)
+    # The last rows say the same in each.
+    a, b, c = p.pixels(29, 0, 10), p.pixels(29, 51, 10), p.pixels(14, 51, 10)
+    assert a == b or p.pixels(29, 0, 3) == p.pixels(29, 51, 3), "left and right differ"
+    for line in range(1, 10):
+        same(p.pixels(28 - line, 1, 5), p.pixels(28 - line, 52, 5), f"line {line} from below")
+        same(p.pixels(28 - line, 1, 5), p.pixels(13 - line, 52, 5), f"line {line} from below in the upper one")
+
+
+# Sessions without a window.
+
+
+@test
+def closing_keeps_everything(s):
+    t, env = Panes(s), s.keep()
+    p = s.rutty(env=env)
+    t.wait(1)
+    time.sleep(0.8)
+    s.key(CTRL, "p"), s.type("r"), t.wait(2)
+    s.key(CTRL, "t"), s.type("n"), t.wait(3)
+    s.key(CTRL, "q")
+    same(p.wait(5), 0, "exit")
+    time.sleep(0.3)
+    assert all(t.alive(n) for n in (1, 2, 3)), "all go on"
+
+    def do():
+        s.type("c"), s.key(ALT, "Left"), s.type("b"), s.key(ALT, "Left"), s.type("a")
+
+    q = s.picture(after=3500, env=env, do=do)
+    same([t.keys(n) for n in (1, 2, 3)], [b"a", b"b", b"c"], "keys")
+    same(panes(q, (0, 5), (5, 10), (5, 50), (5, 70)), [0, 1, 0, 2], "panes")
+    assert not os.path.exists(s.path("pane4")), "nothing new was started"
+
+
+@test
+def a_crash_keeps_sessions(s):
+    """The window is killed while a program writes. It goes on, and what it wrote is in the next one: all but the
+    last second before that, of which this looks at the lines from the start."""
+    env = s.keep()
+    code = "import sys,time\nfor i in range(40000):\n sys.stdout.write(f'{i}\\r\\n'); i%1000 or (sys.stdout.flush(), time.sleep(.05))\nsys.stdout.write('\\x1b[6n'); sys.stdout.flush(); open(" + repr(s.path("done")) + ",'w').write('1'); time.sleep(60)"
+    p = s.rutty(*python(code), env=env, config="[scrolling]\nhistory = 100000\n")
+    time.sleep(1.7)
+    p.kill()
+    p.wait()
+    assert not os.path.exists(s.path("done")), "too fast for this test"
+    until(lambda: os.path.exists(s.path("done")), 6, "the program, which nobody reads from")
+    shot = s.picture(after=2500, env=env, config="[scrolling]\nhistory = 100000\n", do=lambda: (s.key(SHIFT, "Home")))
+    want = s.picture("-e", "sh", "-c", "seq 0 28; sleep 60", after=1500)
+    for line in range(29):
+        same(shot.pixels(line, 0, 6), want.pixels(line, 0, 6), f"line {line}")
+
+
+@test
+def all_closed_windows_come_back(s):
+    t, env = Panes(s), s.keep()
+    a = s.rutty(env=env)
+    t.wait(1)
+    b = s.rutty(env=env)
+    t.wait(2)
+    time.sleep(0.5)
+    for p in (a, b):
+        p.kill(), p.wait()
+    time.sleep(0.3)
+    c = s.rutty(env=env)
+    other = until(s.windows, 5, "the other window")
+    time.sleep(0.8)
+    same(len(other), 1, "windows more")
+    assert t.alive(1) and t.alive(2) and not os.path.exists(s.path("pane3"))
+    # None is closed now, so this is a new one.
+    d = s.rutty(env=env)
+    t.wait(3)
+    assert c.poll() is None and d.poll() is None
+
+
+@test
+def a_pane_moves_to_its_own_window(s):
+    t, env = Panes(s), s.keep()
+    p = s.rutty(env=env)
+    t.wait(1)
+    time.sleep(0.8)
+    s.key(CTRL, "p"), s.type("r"), t.wait(2)
+    s.key(CTRL, "o"), s.type("m")
+    until(lambda: t.size(1) == "100x30" and t.size(2) == "100x30", 5, "two windows with a pane each")
+    time.sleep(0.5)
+    s.type("b")
+    until(lambda: t.keys(2) == b"b", 2, "the new one has the keyboard")
+    p.kill(), p.wait()
+    assert t.alive(1) and t.alive(2)
+
+
+@test
+def an_update_goes_on_with_old_sessions(s):
+    t, env = Panes(s), s.keep()
+    p = s.rutty(env=env)
+    t.wait(1)
+    time.sleep(0.8)
+    keeper = read(s.path("keeper.lock"))
+    started = lambda: read(f"/proc/{int(keeper)}/environ")
+    p.kill(), p.wait()
+    new = {**env, "RUTTY_VERSION": "99.0.0"}
+    q = s.picture(after=2500, env=new, do=lambda: s.type("a"))
+    same((t.keys(1), panes(q, (5, 5))), (b"a", [1]), "the old session in the new version")
+    same(read(s.path("keeper.lock")), keeper, "the same process")
+    time.sleep(0.3)
+    r = s.picture(after=2000, env=new, do=lambda: s.type("a"))
+    same((t.keys(1), panes(r, (5, 5)), started() != b""), (b"aa", [1], True), "and again")
+
+
+@test
+def pictures_survive_closing(s):
+    """The GPU had them, and there is another one now. Also one that came while there was no window."""
+    env = s.keep()
+    square = lambda n, c: f"\x1b_Ga=T,f=24,s=40,v=40,i={n},C=1;{base64.b64encode(bytes(c) * 1600).decode()}\x1b\\\\"
+    code = f"""import time
+print({square(1, (250, 10, 20))!r}, end='', flush=True); time.sleep(2.5)
+print('\\x1b[1;20H' + {square(2, (10, 250, 20))!r}, end='', flush=True); time.sleep(60)"""
+    p = s.rutty(*python(code), env=env)
+    time.sleep(1.8)
+    s.key(CTRL, "q")
+    same(p.wait(5), 0, "exit")
+    time.sleep(1.2)
+    q = s.picture(after=1500, env=env)
+    same([q.at(20, 20), q.at(19 * q.cw + 20, 20)], [(250, 10, 20), (10, 250, 20)], "both")
+    q = s.picture(after=1500, env=env)
+    same([q.at(20, 20), q.at(19 * q.cw + 20, 20)], [(250, 10, 20), (10, 250, 20)], "and once more")
+
+
+@test
+def zellij_gets_its_keys(s):
+    """One that runs in a pane has the same keys, which are for it then."""
+    log = s.path("keys")
+    s.write("zellij", "#!/usr/bin/python3 -I\n" + KEYLOG % (b"", log))
+    os.chmod(s.path("zellij"), 0o755)
+    s.rutty("-e", s.path("zellij"))
+    settled(log)
+    s.key(CTRL, "p"), s.type("n")
+    s.key(CTRL, SHIFT, "q")
+    until(lambda: read(log).startswith(b"\x10n"), 3, f"the keys, got {read(log)!r}")
+
+
+def reboot(s, restore):
+    """Everything is killed, then rutty opened again."""
+    env = s.keep()
+    config = f'restore = "{restore}"\n'
+    os.makedirs(s.path("here"), exist_ok=True)
+    p = s.rutty("--working-directory", s.path("here"), env=env, config=config)
+    time.sleep(1.5)
+    s.type("echo seen\n")
+    s.key(CTRL, "p"), s.type("r")
+    time.sleep(0.6)
+    s.type("cd /\n")
+    time.sleep(1.6)
+    p.kill(), p.wait()
+    time.sleep(0.2)
+    s.end_keeper()
+    for f in ("a", "b"):
+        if os.path.exists(s.path(f)):
+            os.unlink(s.path(f))
+    q = s.picture(after=3000, env=env, config=config, do=lambda: (s.type("pwd > " + s.path("b") + "\n"), s.key(ALT, "Left"), s.type("pwd > " + s.path("a") + "\n")))
+    got = read(s.path("a")).decode().strip(), read(s.path("b")).decode().strip()
+    if restore == "off":
+        same(q.blank(5, 50), True, "a line between panes")
+    else:
+        same(got, (s.path("here"), "/"), "folders")
+        assert not q.blank(20, 50), "a line between panes"
+    same(not q.blank(1, 0, 4), restore == "text" or not q.blank(1, 0, 4), "what was written")
+    if restore == "text":
+        assert not q.blank(3, 0, 5), "what was written is there"
+
+
+@test
+def after_a_reboot_the_layout_is_back(s):
+    reboot(s, "layout")
+
+
+@test
+def after_a_reboot_the_text_is_back(s):
+    reboot(s, "text")
+
+
+@test
+def after_a_reboot_nothing_is_back(s):
+    reboot(s, "off")
+    assert not os.path.exists(s.env["XDG_STATE_HOME"] + "/rutty/windows.json")
 
 
 main()

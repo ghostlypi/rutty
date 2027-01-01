@@ -1,10 +1,36 @@
 //! Configuration: Alacritty's keys (the subset below) as JSON or TOML. Falls back to
 //! Alacritty's own config file so an existing setup carries over unchanged.
+use crate::layout::Side;
+use crate::tire::Corner;
 use crate::flow::{Mode, Rate};
 use crate::gpu::Choice;
 use crate::settings::{self, get};
 use std::path::PathBuf;
 use toml::{Table, Value};
+
+/// The keys for panes and tabs come in groups, as in Zellij: one key starts a group, and then each key
+/// does something until Escape.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Keys {
+    /// All go to the program, except those with no group.
+    Normal,
+    /// Really all go there, but the one that ends this.
+    Locked,
+    Pane,
+    Tab,
+    Resize,
+    Move,
+    Scroll,
+    Session,
+}
+
+pub const GROUPS: [(&str, Keys); 8] = [("Normal", Keys::Normal), ("Locked", Keys::Locked), ("Pane", Keys::Pane), ("Tab", Keys::Tab), ("Resize", Keys::Resize), ("Move", Keys::Move), ("Scroll", Keys::Scroll), ("Session", Keys::Session)];
+
+impl Keys {
+    pub fn name(self) -> &'static str {
+        GROUPS.iter().find(|g| g.1 == self).map_or("", |g| g.0)
+    }
+}
 
 /// What a shortcut does. Named as in Alacritty where it has the same.
 #[derive(Clone, PartialEq, Debug)]
@@ -26,12 +52,52 @@ pub enum Action {
     ScrollToTop,
     ScrollToBottom,
     NextOutputMode,
+    OutputAuto,
     OutputLive,
     OutputJump,
     OutputLog,
+    PreviousError,
+    NextError,
+    PreviousCommand,
+    NextCommand,
+    ScrollLineUp,
+    ScrollLineDown,
+    ScrollHalfPageUp,
+    ScrollHalfPageDown,
+    /// Start a group of keys, or go back to normal.
+    Group(Keys),
+    /// Next to the active one, where there is more room or on that side.
+    NewPane(Option<Side>),
+    NewFloatingPane,
+    ClosePane,
+    Focus(Side),
+    /// At the edge, the tab on that side.
+    FocusOrTab(Side),
+    FocusNext,
+    Zoom,
+    /// Out of the others into the air, or back.
+    Float,
+    ShowFloating,
+    Pin,
+    MovePane(Side),
+    Grow(Side),
+    Shrink(Side),
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    LastTab,
+    GoToTab(usize),
+    RenameTab,
+    MoveTabLeft,
+    MoveTabRight,
+    PaneToNewTab,
+    PaneToNewWindow,
+    NewWindow,
+    CloseWindow,
 }
 
-const ACTIONS: [(&str, Action); 16] = [
+const ACTIONS: [(&str, Action); 84] = [
     ("ReceiveChar", Action::ReceiveChar),
     ("None", Action::None),
     ("Copy", Action::Copy),
@@ -45,13 +111,172 @@ const ACTIONS: [(&str, Action); 16] = [
     ("ScrollToTop", Action::ScrollToTop),
     ("ScrollToBottom", Action::ScrollToBottom),
     ("NextOutputMode", Action::NextOutputMode),
+    ("OutputAuto", Action::OutputAuto),
     ("OutputLive", Action::OutputLive),
     ("OutputJump", Action::OutputJump),
     ("OutputLog", Action::OutputLog),
+    ("PreviousError", Action::PreviousError),
+    ("NextError", Action::NextError),
+    ("PreviousCommand", Action::PreviousCommand),
+    ("NextCommand", Action::NextCommand),
+    ("ScrollLineUp", Action::ScrollLineUp),
+    ("ScrollLineDown", Action::ScrollLineDown),
+    ("ScrollHalfPageUp", Action::ScrollHalfPageUp),
+    ("ScrollHalfPageDown", Action::ScrollHalfPageDown),
+    ("NormalKeys", Action::Group(Keys::Normal)),
+    ("LockKeys", Action::Group(Keys::Locked)),
+    ("PaneKeys", Action::Group(Keys::Pane)),
+    ("TabKeys", Action::Group(Keys::Tab)),
+    ("ResizeKeys", Action::Group(Keys::Resize)),
+    ("MoveKeys", Action::Group(Keys::Move)),
+    ("ScrollKeys", Action::Group(Keys::Scroll)),
+    ("SessionKeys", Action::Group(Keys::Session)),
+    ("NewPane", Action::NewPane(Option::None)),
+    ("NewPaneLeft", Action::NewPane(Some(Side::Left))),
+    ("NewPaneRight", Action::NewPane(Some(Side::Right))),
+    ("NewPaneUp", Action::NewPane(Some(Side::Up))),
+    ("NewPaneDown", Action::NewPane(Some(Side::Down))),
+    ("NewFloatingPane", Action::NewFloatingPane),
+    ("ClosePane", Action::ClosePane),
+    ("FocusLeft", Action::Focus(Side::Left)),
+    ("FocusRight", Action::Focus(Side::Right)),
+    ("FocusUp", Action::Focus(Side::Up)),
+    ("FocusDown", Action::Focus(Side::Down)),
+    ("FocusLeftOrTab", Action::FocusOrTab(Side::Left)),
+    ("FocusRightOrTab", Action::FocusOrTab(Side::Right)),
+    ("FocusNext", Action::FocusNext),
+    ("ZoomPane", Action::Zoom),
+    ("FloatPane", Action::Float),
+    ("ShowFloatingPanes", Action::ShowFloating),
+    ("PinPane", Action::Pin),
+    ("MovePaneLeft", Action::MovePane(Side::Left)),
+    ("MovePaneRight", Action::MovePane(Side::Right)),
+    ("MovePaneUp", Action::MovePane(Side::Up)),
+    ("MovePaneDown", Action::MovePane(Side::Down)),
+    ("GrowLeft", Action::Grow(Side::Left)),
+    ("GrowRight", Action::Grow(Side::Right)),
+    ("GrowUp", Action::Grow(Side::Up)),
+    ("GrowDown", Action::Grow(Side::Down)),
+    ("ShrinkLeft", Action::Shrink(Side::Left)),
+    ("ShrinkRight", Action::Shrink(Side::Right)),
+    ("ShrinkUp", Action::Shrink(Side::Up)),
+    ("ShrinkDown", Action::Shrink(Side::Down)),
+    ("NewTab", Action::NewTab),
+    ("CloseTab", Action::CloseTab),
+    ("NextTab", Action::NextTab),
+    ("PreviousTab", Action::PreviousTab),
+    ("LastTab", Action::LastTab),
+    ("Tab1", Action::GoToTab(0)),
+    ("Tab2", Action::GoToTab(1)),
+    ("Tab3", Action::GoToTab(2)),
+    ("Tab4", Action::GoToTab(3)),
+    ("Tab5", Action::GoToTab(4)),
+    ("Tab6", Action::GoToTab(5)),
+    ("Tab7", Action::GoToTab(6)),
+    ("Tab8", Action::GoToTab(7)),
+    ("Tab9", Action::GoToTab(8)),
+    ("RenameTab", Action::RenameTab),
+    ("MoveTabLeft", Action::MoveTabLeft),
+    ("MoveTabRight", Action::MoveTabRight),
+    ("PaneToNewTab", Action::PaneToNewTab),
+    ("PaneToNewWindow", Action::PaneToNewWindow),
+    ("NewWindow", Action::NewWindow),
+    ("CloseWindow", Action::CloseWindow),
 ];
 
+/// The keys for panes and tabs, by group: keys that do the same, and what. They are Zellij's. Those of
+/// `Keys::Normal` work in every group but `Locked`.
+#[rustfmt::skip]
+const ZELLIJ: &[(Keys, &[(&str, &str)], Action)] = {
+    use {Action::*, Keys::*, Side::*};
+    &[
+        (Locked, &[("g", "Control")], Group(Normal)),
+        (Normal, &[("g", "Control")], Group(Locked)),
+        (Normal, &[("p", "Control")], Group(Keys::Pane)),
+        (Normal, &[("t", "Control")], Group(Tab)),
+        (Normal, &[("n", "Control")], Group(Resize)),
+        (Normal, &[("h", "Control")], Group(Move)),
+        (Normal, &[("s", "Control")], Group(Scroll)),
+        (Normal, &[("o", "Control")], Group(Session)),
+        (Normal, &[("q", "Control")], CloseWindow),
+        (Normal, &[("n", "Alt")], NewPane(Option::None)),
+        (Normal, &[("f", "Alt")], ShowFloating),
+        (Normal, &[("h", "Alt"), ("ArrowLeft", "Alt")], FocusOrTab(Left)),
+        (Normal, &[("l", "Alt"), ("ArrowRight", "Alt")], FocusOrTab(Right)),
+        (Normal, &[("k", "Alt"), ("ArrowUp", "Alt")], Focus(Up)),
+        (Normal, &[("j", "Alt"), ("ArrowDown", "Alt")], Focus(Down)),
+        (Normal, &[("=", "Alt"), ("+", "Alt")], Grow(Right)),
+        (Normal, &[("-", "Alt")], Shrink(Right)),
+        (Normal, &[("i", "Alt")], MoveTabLeft),
+        (Normal, &[("o", "Alt")], MoveTabRight),
+
+        (Keys::Pane, &[("n", "")], NewPane(Option::None)),
+        (Keys::Pane, &[("r", "")], NewPane(Some(Right))),
+        (Keys::Pane, &[("d", "")], NewPane(Some(Down))),
+        (Keys::Pane, &[("x", "")], ClosePane),
+        (Keys::Pane, &[("f", "")], Zoom),
+        (Keys::Pane, &[("w", "")], ShowFloating),
+        (Keys::Pane, &[("e", "")], Float),
+        (Keys::Pane, &[("i", "")], Pin),
+        (Keys::Pane, &[("p", "")], FocusNext),
+        (Keys::Pane, &[("ArrowLeft", ""), ("h", "")], Focus(Left)),
+        (Keys::Pane, &[("ArrowDown", ""), ("j", "")], Focus(Down)),
+        (Keys::Pane, &[("ArrowUp", ""), ("k", "")], Focus(Up)),
+        (Keys::Pane, &[("ArrowRight", ""), ("l", "")], Focus(Right)),
+
+        (Tab, &[("n", "")], NewTab),
+        (Tab, &[("r", "")], RenameTab),
+        (Tab, &[("x", "")], CloseTab),
+        (Tab, &[("b", "")], PaneToNewTab),
+        (Tab, &[("ArrowLeft", ""), ("h", ""), ("ArrowUp", ""), ("k", "")], PreviousTab),
+        (Tab, &[("ArrowRight", ""), ("l", ""), ("ArrowDown", ""), ("j", "")], NextTab),
+        (Tab, &[("Tab", "")], LastTab),
+        (Tab, &[("1", "")], GoToTab(0)),
+        (Tab, &[("2", "")], GoToTab(1)),
+        (Tab, &[("3", "")], GoToTab(2)),
+        (Tab, &[("4", "")], GoToTab(3)),
+        (Tab, &[("5", "")], GoToTab(4)),
+        (Tab, &[("6", "")], GoToTab(5)),
+        (Tab, &[("7", "")], GoToTab(6)),
+        (Tab, &[("8", "")], GoToTab(7)),
+        (Tab, &[("9", "")], GoToTab(8)),
+
+        (Resize, &[("ArrowLeft", ""), ("h", "")], Grow(Left)),
+        (Resize, &[("ArrowDown", ""), ("j", "")], Grow(Down)),
+        (Resize, &[("ArrowUp", ""), ("k", "")], Grow(Up)),
+        (Resize, &[("ArrowRight", ""), ("l", "")], Grow(Right)),
+        (Resize, &[("h", "Shift")], Shrink(Left)),
+        (Resize, &[("j", "Shift")], Shrink(Down)),
+        (Resize, &[("k", "Shift")], Shrink(Up)),
+        (Resize, &[("l", "Shift")], Shrink(Right)),
+        (Resize, &[("=", ""), ("+", "")], Grow(Right)),
+        (Resize, &[("-", "")], Shrink(Right)),
+
+        (Move, &[("ArrowLeft", ""), ("h", "")], MovePane(Left)),
+        (Move, &[("ArrowDown", ""), ("j", "")], MovePane(Down)),
+        (Move, &[("ArrowUp", ""), ("k", "")], MovePane(Up)),
+        (Move, &[("ArrowRight", ""), ("l", "")], MovePane(Right)),
+
+        (Scroll, &[("ArrowDown", ""), ("j", "")], ScrollLineDown),
+        (Scroll, &[("ArrowUp", ""), ("k", "")], ScrollLineUp),
+        (Scroll, &[("PageDown", ""), ("f", "Control"), ("ArrowRight", ""), ("l", "")], ScrollPageDown),
+        (Scroll, &[("PageUp", ""), ("b", "Control"), ("ArrowLeft", ""), ("h", "")], ScrollPageUp),
+        (Scroll, &[("d", "")], ScrollHalfPageDown),
+        (Scroll, &[("u", "")], ScrollHalfPageUp),
+        (Scroll, &[("e", "")], PreviousError),
+        (Scroll, &[("e", "Shift")], NextError),
+        (Scroll, &[("c", "")], PreviousCommand),
+        (Scroll, &[("c", "Shift")], NextCommand),
+        (Scroll, &[("c", "Control")], ScrollToBottom),
+
+        (Session, &[("d", "")], CloseWindow),
+        (Session, &[("n", "")], NewWindow),
+        (Session, &[("m", "")], PaneToNewWindow),
+    ]
+};
+
 /// Kept clear of Zellij's keys, for those who run it; a test holds this list against them.
-const DEFAULTS: [(&str, &str, Action); 14] = [
+const DEFAULTS: [(&str, &str, Action); 18] = [
     ("c", "Control|Shift", Action::Copy),
     ("v", "Control|Shift", Action::Paste),
     ("m", "Control|Shift", Action::NextOutputMode),
@@ -66,6 +291,10 @@ const DEFAULTS: [(&str, &str, Action); 14] = [
     ("PageDown", "Shift", Action::ScrollPageDown),
     ("Home", "Shift", Action::ScrollToTop),
     ("End", "Shift", Action::ScrollToBottom),
+    ("ArrowUp", "Control|Shift", Action::PreviousError),
+    ("ArrowDown", "Control|Shift", Action::NextError),
+    ("PageUp", "Control|Shift", Action::PreviousCommand),
+    ("PageDown", "Control|Shift", Action::NextCommand),
 ];
 
 /// Besides those, what everything on a Mac has.
@@ -110,12 +339,26 @@ pub struct Binding {
     pub key: String,
     pub mods: Mods,
     pub action: Action,
+    /// None for those that always work.
+    pub group: Option<Keys>,
 }
 
 impl Binding {
     fn new(key: &str, mods: Mods, action: Action) -> Binding {
         let key = if key.eq_ignore_ascii_case("Return") { "Enter" } else { key };
-        Binding { key: key.into(), mods, action }
+        Binding { key: key.into(), mods, action, group: None }
+    }
+
+    fn label(&self) -> String {
+        let mods = [(self.mods.ctrl, "Ctrl+"), (self.mods.alt, "Alt+"), (self.mods.sup, "Super+"), (self.mods.shift, "Shift+")];
+        let key = match self.key.as_str() {
+            "ArrowLeft" => "←",
+            "ArrowRight" => "→",
+            "ArrowUp" => "↑",
+            "ArrowDown" => "↓",
+            k => k,
+        };
+        mods.iter().filter(|m| m.0).map(|m| m.1).chain([key]).collect()
     }
 
     /// `base` is the key without modifiers, `typed` what it produces with them. Symbols match
@@ -127,6 +370,26 @@ impl Binding {
     }
 }
 
+/// What to bring back once the programs are gone, because the computer was off.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Restore {
+    Off,
+    /// Windows, tabs and panes, with new shells in the same folders.
+    Layout,
+    /// And what was written in them, which is kept on disk for that.
+    Text,
+}
+
+impl Restore {
+    pub const NAMES: [(&str, Restore); 3] = [("off", Restore::Off), ("layout", Restore::Layout), ("text", Restore::Text)];
+    pub fn parse(s: &str) -> Option<Restore> {
+        Self::NAMES.iter().find(|n| n.0 == s).map(|n| n.1)
+    }
+    pub fn name(self) -> &'static str {
+        Self::NAMES.iter().find(|n| n.1 == self).map_or("", |n| n.0)
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     /// Named with --config.
@@ -134,6 +397,8 @@ pub struct Config {
     pub gpu: Choice,
     pub output: Mode,
     pub fps: Rate,
+    /// Where the tire rolls while output is drawn less often.
+    pub tire: Option<Corner>,
     pub family: String,
     pub size: f32,
     pub shell: Option<(String, Vec<String>)>,
@@ -148,10 +413,18 @@ pub struct Config {
     pub columns: usize,
     pub lines: usize,
     pub padding: u32,
+    /// Text, background, and the background of the one that was jumped to. None leaves errors as they are.
+    pub errors: Option<[u32; 3]>,
+    /// Show how many there are, with arrows to click on.
+    pub error_arrows: bool,
     /// 0-255 indexed, then foreground, background, cursor, 8 faint, bright and faint foreground.
     pub palette: [u32; 269],
     /// The user's first, so that they win over the defaults.
     pub bindings: Vec<Binding>,
+    /// How many of them are the user's.
+    own: usize,
+    /// What comes back after the computer was off.
+    pub restore: Restore,
     /// Held while clicking to open a link; None if switched off.
     pub open_link: Option<Mods>,
     /// Which Option keys are Alt, rather than for typing characters such as @ or €.
@@ -167,6 +440,12 @@ fn color(v: &Value) -> Option<u32> {
 
 pub fn dim(c: u32) -> u32 {
     let f = |s: u32| ((c >> s & 255) * 2 / 3) << s;
+    f(16) | f(8) | f(0)
+}
+
+/// `a` with so many percent of `b`.
+pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
+    let f = |s: u32| ((a >> s & 255) * (100 - percent) + (b >> s & 255) * percent) / 100 << s;
     f(16) | f(8) | f(0)
 }
 
@@ -226,13 +505,22 @@ impl Config {
             let (key, mods, chars, action) = (s("key"), s("mods"), s("chars"), s("action"));
             let known = ACTIONS.iter().find(|a| a.0.eq_ignore_ascii_case(&action)).map(|a| a.1.clone());
             let action = if chars.is_empty() { known } else { Some(Action::Chars(chars)) };
-            match (Mods::parse(&mods), action) {
-                (Some(m), Some(a)) if !key.is_empty() => bindings.push(Binding::new(&key, m, a)),
+            // Alacritty has a `mode` too, for other things.
+            let group = s("keys");
+            let known = GROUPS.iter().find(|g| g.0.eq_ignore_ascii_case(&group)).map(|g| g.1);
+            match (Mods::parse(&mods), action.filter(|_| group.is_empty() || known.is_some())) {
+                (Some(m), Some(a)) if !key.is_empty() => bindings.push(Binding { group: known, ..Binding::new(&key, m, a) }),
                 _ => eprintln!("rutty: ignoring a key binding it does not support: {b}"),
             }
         }
+        let own = bindings.len();
         let mac = if cfg!(target_os = "macos") { &MAC[..] } else { &[] };
         bindings.extend(DEFAULTS.iter().chain(mac).map(|(k, m, a)| Binding::new(k, Mods::parse(m).unwrap_or_default(), a.clone())));
+        // All or none of them: some have a Zellij of their own, or want none.
+        if get(t, "keyboard.pane_keys").and_then(Value::as_bool).unwrap_or(true) {
+            let all = ZELLIJ.iter().flat_map(|(g, keys, a)| keys.iter().map(move |(k, m)| (*g, k, m, a)));
+            bindings.extend(all.map(|(g, k, m, a)| Binding { group: Some(g), ..Binding::new(k, Mods::parse(m).unwrap_or_default(), a.clone()) }));
+        }
         let open_link = match get(t, "mouse.open_link").map(|v| v.as_str().unwrap_or("?")) {
             None => Mods::parse(OPEN_LINK),
             Some("None") => None,
@@ -249,7 +537,15 @@ impl Config {
         }
         let output = get(t, "output.mode").map(|v| v.as_str().and_then(Mode::parse));
         if output == Some(None) {
-            eprintln!("rutty: output.mode must be \"live\", \"jump\" or \"log\"");
+            eprintln!("rutty: output.mode must be \"auto\", \"live\", \"jump\" or \"log\"");
+        }
+        let tire = get(t, "output.tire").map(|v| v.as_str().and_then(Corner::parse));
+        if tire == Some(None) {
+            eprintln!("rutty: output.tire must be \"top-right\", \"bottom-right\", \"top-left\", \"bottom-left\" or \"off\"");
+        }
+        let restore = get(t, "restore").map(|v| v.as_str().and_then(Restore::parse));
+        if restore == Some(None) {
+            eprintln!("rutty: restore must be \"layout\", \"text\" or \"off\"");
         }
         let fps = get(t, "output.fps").map(|v| match v {
             Value::String(s) => Rate::parse(s),
@@ -260,7 +556,8 @@ impl Config {
         }
         Config {
             file: None,
-            output: output.flatten().unwrap_or(Mode::Live),
+            output: output.flatten().unwrap_or(Mode::Auto),
+            tire: tire.flatten().unwrap_or(Some(Corner::TopRight)),
             fps: fps.flatten().unwrap_or(Rate::Refresh(1.0)),
             gpu: gpu.flatten().unwrap_or(Choice::Auto),
             family: get(t, "font.normal.family").and_then(Value::as_str).unwrap_or("monospace").into(),
@@ -275,8 +572,15 @@ impl Config {
             columns: int("window.dimensions.columns", 0).min(1000) as usize,
             lines: int("window.dimensions.lines", 0).min(1000) as usize,
             padding: int("window.padding.x", 0).min(200) as u32,
+            errors: get(t, "errors.highlight").and_then(Value::as_bool).unwrap_or(true).then(|| {
+                let back = col("errors.background".into(), mix(pal[257], pal[1], 20));
+                [col("errors.foreground".into(), pal[9]), back, mix(back, pal[1], 35)]
+            }),
+            error_arrows: get(t, "errors.arrows").and_then(Value::as_bool).unwrap_or(true),
             palette: pal,
             bindings,
+            own,
+            restore: restore.flatten().unwrap_or(Restore::Layout),
             open_link,
             #[cfg(target_os = "macos")]
             option_as_alt: {
@@ -296,9 +600,26 @@ impl Config {
     }
 
     /// What the user or the defaults bound this key to.
-    pub fn action(&self, base: &str, typed: &str, mods: Mods) -> Option<Action> {
-        let b = self.bindings.iter().find(|b| b.matches(base, typed, mods))?;
-        Some(b.action.clone()).filter(|a| *a != Action::ReceiveChar)
+    pub fn action(&self, keys: Keys, base: &str, typed: &str, mods: Mods) -> Option<(Action, bool)> {
+        let works = |b: &&Binding| b.group.is_none_or(|g| g == keys || g == Keys::Normal && keys != Keys::Locked);
+        // A key that the current group has means that, also if it is one that always works.
+        let mut found = self.bindings.iter().filter(works).filter(|b| b.matches(base, typed, mods));
+        let b = found.clone().find(|b| b.group == Some(keys)).or_else(|| found.next())?;
+        // The user's own always come first.
+        let first = self.bindings.iter().filter(works).find(|b| b.matches(base, typed, mods))?;
+        let b = if self.bindings[..self.own].iter().any(|o| std::ptr::eq(o, first)) { first } else { b };
+        Some((b.action.clone(), b.group.is_some())).filter(|a| a.0 != Action::ReceiveChar)
+    }
+
+    /// Keys of a group and what they do, for showing them. Each action once.
+    pub fn hints(&self, keys: Keys) -> Vec<(String, Action)> {
+        let mut out: Vec<(String, Action)> = vec![];
+        for b in self.bindings.iter().filter(|b| b.group == Some(keys)) {
+            if !out.iter().any(|o| o.1 == b.action) && self.action(keys, &b.key, &b.key, b.mods).is_some_and(|a| a.0 == b.action) {
+                out.push((b.label(), b.action.clone()));
+            }
+        }
+        out
     }
 }
 
@@ -378,16 +699,44 @@ mod tests {
         ] } }"#;
         let c = Config::from_table(&parse(Path::new("a.json"), json).unwrap());
         let m = |s| Mods::parse(s).unwrap();
-        assert_eq!(c.action("l", "L", m("Alt|Shift")), Some(Action::NextOutputMode));
-        assert_eq!(c.action("m", "M", m("Control|Shift")), None);
-        assert_eq!(c.action("Insert", "", m("Shift")), Some(Action::None));
-        assert_eq!(c.action("c", "C", m("Control|Shift")), Some(Action::Paste));
-        assert_eq!(c.action("x", "x", m("")), None);
+        assert_eq!(c.action(Keys::Normal, "l", "L", m("Alt|Shift")).map(|a| a.0), Some(Action::NextOutputMode));
+        assert_eq!(c.action(Keys::Normal, "m", "M", m("Control|Shift")).map(|a| a.0), None);
+        assert_eq!(c.action(Keys::Normal, "Insert", "", m("Shift")).map(|a| a.0), Some(Action::None));
+        assert_eq!(c.action(Keys::Normal, "c", "C", m("Control|Shift")).map(|a| a.0), Some(Action::Paste));
+        assert_eq!(c.action(Keys::Normal, "x", "x", m("")).map(|a| a.0), None);
         // Untouched defaults stay, on layouts where + needs Shift or does not.
-        assert_eq!(c.action("=", "+", m("Control|Shift")), Some(Action::IncreaseFontSize));
-        assert_eq!(c.action("+", "+", m("Control")), Some(Action::IncreaseFontSize));
-        assert_eq!(c.action("0", "0", m("Control")), Some(Action::ResetFontSize));
+        assert_eq!(c.action(Keys::Normal, "=", "+", m("Control|Shift")).map(|a| a.0), Some(Action::IncreaseFontSize));
+        assert_eq!(c.action(Keys::Normal, "+", "+", m("Control")).map(|a| a.0), Some(Action::IncreaseFontSize));
+        assert_eq!(c.action(Keys::Normal, "0", "0", m("Control")).map(|a| a.0), Some(Action::ResetFontSize));
         assert_eq!(c.open_link, Some(m("Alt|Shift")));
+    }
+
+    #[test]
+    fn groups_of_keys() {
+        let json = r#"{ "keyboard": { "bindings": [
+            { "key": "n", "keys": "Pane", "action": "NewPaneDown" },
+            { "key": "p", "mods": "Control", "action": "ReceiveChar" },
+            { "key": "b", "mods": "Alt", "action": "PaneKeys" },
+            { "key": "b", "keys": "Nonsense", "action": "PaneKeys" }
+        ] } }"#;
+        let c = Config::from_table(&parse(Path::new("a.json"), json).unwrap());
+        let m = |s| Mods::parse(s).unwrap();
+        let act = |k, key, mods| c.action(k, key, key, m(mods)).map(|a| a.0);
+        assert_eq!(act(Keys::Pane, "n", ""), Some(Action::NewPane(Some(Side::Down))));
+        assert_eq!(act(Keys::Normal, "n", ""), None);
+        assert_eq!((act(Keys::Normal, "p", "Control"), act(Keys::Normal, "b", "Alt")), (None, Some(Action::Group(Keys::Pane))));
+        assert_eq!((act(Keys::Locked, "t", "Control"), act(Keys::Locked, "g", "Control")), (None, Some(Action::Group(Keys::Normal))));
+        assert_eq!(act(Keys::Locked, "c", "Control|Shift"), Some(Action::Copy));
+        // In its own group a key means what it does there.
+        assert_eq!(act(Keys::Scroll, "c", "Control"), Some(Action::ScrollToBottom));
+        let hints = c.hints(Keys::Pane);
+        assert_eq!(hints[0], ("n".into(), Action::NewPane(Some(Side::Down))));
+        assert!(hints.contains(&("←".into(), Action::Focus(Side::Left))) && !hints.iter().any(|h| h.1 == Action::NewPane(None)));
+        let none = Config::from_table(&"[keyboard]\npane_keys = false".parse().unwrap());
+        assert_eq!(none.action(Keys::Normal, "t", "t", m("Control")), None);
+        for (name, a) in &ACTIONS {
+            assert_eq!(ACTIONS.iter().filter(|b| b.0 == *name || b.1 == *a).count(), 1, "{name}");
+        }
     }
 
     #[test]
@@ -404,8 +753,18 @@ mod tests {
         zellij.extend([("p", m("Alt|Shift")), ("PageUp", m("")), ("PageDown", m(""))]);
         let c = Config::from_table(&Table::new());
         for (key, mods) in zellij {
-            assert_eq!(c.action(key, key, mods), None, "{key} {mods:?}");
+            // Apart from those that are the same on purpose, and left to Zellij where it runs.
+            assert!(c.action(Keys::Normal, key, key, mods).is_none_or(|a| a.1), "{key} {mods:?}");
         }
+    }
+
+    #[test]
+    fn colors_of_errors() {
+        let c = |s: &str| Config::from_table(&s.parse().unwrap()).errors;
+        assert_eq!(mix(0x000000, 0xff6432, 50), 0x7f3219);
+        assert_eq!(c("").map(|e| e[0]), Some(0xc55555));
+        assert_eq!(c("[errors]\nforeground = \"#010203\"\nbackground = \"#040506\"").map(|e| (e[0], e[1])), Some((0x010203, 0x040506)));
+        assert_eq!(c("[errors]\nhighlight = false"), None);
     }
 
     #[test]

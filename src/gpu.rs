@@ -59,6 +59,7 @@ pub struct Pictures {
 }
 
 struct Texture {
+    size: (u32, u32),
     image: Image,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
@@ -553,6 +554,35 @@ impl Gpu {
         }
     }
 
+    /// Pictures as they were uploaded, for somebody who goes on with them. Waits for the GPU.
+    pub fn read_back(&mut self, keys: &[u64]) -> R<Vec<(u64, Vec<u8>)>> {
+        let mut out = vec![];
+        // SAFETY: nothing else is running once the device is idle, and both frames start over later.
+        unsafe {
+            let dev = &self.dev;
+            dev.device_wait_idle()?;
+            let f = &self.frames[self.frame];
+            for (key, t) in keys.iter().filter_map(|k| Some((*k, self.textures.get(k)?))) {
+                let size = t.size.0 as usize * t.size.1 as usize * 4;
+                let buf = make_buffer(dev, &self.mem, size, vk::BufferUsageFlags::TRANSFER_DST)?;
+                dev.begin_command_buffer(f.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                let sync = |b: vk::ImageMemoryBarrier2| dev.cmd_pipeline_barrier2(f.cmd, &vk::DependencyInfo::default().image_memory_barriers(&[b]));
+                sync(barrier(t.image.img, SAMPLED, COPY_SRC));
+                let extent = vk::Extent3D { width: t.size.0, height: t.size.1, depth: 1 };
+                let region = vk::BufferImageCopy { image_subresource: LAYERS, image_extent: extent, ..Default::default() };
+                dev.cmd_copy_image_to_buffer(f.cmd, t.image.img, COPY_SRC.0, buf.buf, &[region]);
+                sync(barrier(t.image.img, COPY_SRC, SAMPLED));
+                dev.end_command_buffer(f.cmd)?;
+                let cmd = [vk::CommandBufferSubmitInfo::default().command_buffer(f.cmd)];
+                dev.queue_submit2(self.queue, &[vk::SubmitInfo2::default().command_buffer_infos(&cmd)], vk::Fence::null())?;
+                dev.device_wait_idle()?;
+                out.push((key, std::slice::from_raw_parts(buf.ptr, size).to_vec()));
+                free_buffer(dev, &buf);
+            }
+        }
+        Ok(out)
+    }
+
     /// Render and present. `damage` is what differs from the last frame; None for everything.
     /// Only the parts of the swapchain image that are out of date get drawn.
     /// Returns false if the swapchain was out of date and nothing was shown.
@@ -676,7 +706,7 @@ impl Gpu {
                 dev.cmd_copy_buffer_to_image(f.cmd, staging.buf, t.image.img, COPY_DST.0, &[region]);
                 sync(&[barrier(t.image.img, COPY_DST, SAMPLED)]);
                 f.trash.0.push(staging);
-                self.textures.insert(u.key, t);
+                f.trash.1.extend(self.textures.insert(u.key, t));
             }
             f.trash.1.extend(pictures.freed.drain(..).filter_map(|k| self.textures.remove(&k)));
 
@@ -870,7 +900,7 @@ unsafe fn make_texture(
         let pool = dev.create_descriptor_pool(&info, None).inspect_err(|_| free_image(dev, &image))?;
         let layouts = [layout];
         let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
-        let mut t = Texture { image, pool, set: vk::DescriptorSet::null() };
+        let mut t = Texture { size, image, pool, set: vk::DescriptorSet::null() };
         t.set = dev.allocate_descriptor_sets(&info).inspect_err(|_| free_texture(dev, &t))?[0];
         let ii = [vk::DescriptorImageInfo::default().image_view(t.image.view).image_layout(SAMPLED.0)];
         let w = vk::WriteDescriptorSet::default()
@@ -1039,7 +1069,7 @@ unsafe fn make_image(dev: &Device, mem: &vk::PhysicalDeviceMemoryProperties, for
             .mip_levels(1)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
         let img = dev.create_image(&info, None)?;
         let prefs = [vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty()];
         let m = allocate(dev, mem, dev.get_image_memory_requirements(img), &prefs)?;

@@ -28,6 +28,9 @@ Terminal emulation is our own, in `term/`.
 `packaging/build.sh` in a system old enough for the result to run on others. On JitHub, pushing the tag
 `v<version>` builds all of it and makes a release (`.forgejo/workflows/release.yml`).
 
+An update takes over what is running: windows that are open stay with the old version until you close
+them, and come back in the new one.
+
 The package has rutty, rutty-view, the launcher entry and the icon. Raise `version` in `Cargo.toml` for a new one;
 for the same version again, use `dnf reinstall`.
 
@@ -36,6 +39,7 @@ for the same version again, use `dnf reinstall`.
 [BUILD.md](../BUILD.md) says how to make the app. What is different there:
 
 - Each window is a program of its own. Cmd+N opens another.
+- Closing a window ends what runs in it. Only on Linux does that go on, see [Closing a window](#closing-a-window).
 - The shell is started as a login shell, which is what sets `PATH`.
 - Option types characters such as `@` or `€`, as the keyboard has them. To make it Alt, for Zellij's keys
   for example: `"window": { "option_as_alt": "Both" }`, or `"OnlyLeft"` or `"OnlyRight"`.
@@ -57,8 +61,9 @@ Example:
       "gpu": "auto", // the display's GPU; or "integrated" / "discrete" (rutty only)
       "font": { "size": 12, "normal": { "family": "JetBrains Mono" } },
       "window": { "padding": { "x": 6 }, "dimensions": { "columns": 200, "lines": 50 } },
+      "restore": "layout", // after the computer was off; or "text" / "off" (rutty only; see below)
       "scrolling": { "history": 10000, "commands": 5 }, // lines, at most 100000; see Memory
-      "output": { "mode": "live", "fps": "vsync" }, // rutty only; see below
+      "output": { "mode": "auto", "fps": "vsync" }, // rutty only; see below
       "viewer": { "decode": "auto", "volume": 100, "loop": false }, // for rutty-view
       "terminal": { "shell": { "program": "/bin/bash", "args": ["-i"] } },
       "colors": { "primary": { "background": "#1e1e1e", "foreground": "#26a269" } },
@@ -71,9 +76,7 @@ Alacritty keys are ignored. Without that file, `rutty.toml` and then
 
 ## Keys
 
-See [default keybinds](default-keybinds.md) for the keys and their action names.
-
-None of these are Zellij keys. Change them with Alacritty's `keyboard.bindings`; yours win
+See [default keybinds](default-keybinds.md) for the keys and their action names. Change them with Alacritty's `keyboard.bindings`; yours win
 over the defaults:
 
     "keyboard": { "bindings": [
@@ -84,24 +87,122 @@ over the defaults:
 
 `mods` combines `Control`, `Shift`, `Alt` and `Super` with `|`. `None` makes a key do nothing.
 
+The keys for panes and tabs come in groups: Ctrl+P starts the one for panes, and then N is a new pane. `"keys"` says
+which group a key of yours is in. With `"Normal"` it works in all groups, but not while the keys are locked; without `"keys"` it
+always works:
+
+    { "key": "V", "keys": "Pane", "action": "NewPaneRight" }, // after Ctrl+P
+    { "key": "T", "mods": "Alt", "action": "TabKeys" },       // another key for a group
+    { "key": "P", "mods": "Control", "action": "ReceiveChar" } // Ctrl+P is the program's again
+
+Groups are `Normal`, `Locked`, `Pane`, `Tab`, `Resize`, `Move`, `Scroll` and `Session`. To have none of these keys, and
+only those of your own:
+
+    "keyboard": { "pane_keys": false }
+
 Ctrl+click opens a link. Where a program uses the mouse, as Zellij does, that is
 Ctrl+Shift+click, since Ctrl+click belongs to the program. `"mouse": { "open_link": "Alt" }`
 changes the modifier and `"None"` turns it off. Shift+drag always selects text.
 
+## Panes and tabs
+
+Each pane is a shell of its own, with its own history and output mode. A right click opens a menu with everything one
+can do with it. Where a program uses the mouse, that is Shift and a right click.
+
+| With the mouse | |
+| --- | --- |
+| click a pane | type there |
+| drag the line between two | make one larger |
+| click a tab, or the `+` | go there, or open a new one |
+| drag a tab, double-click it, right-click it | move it, rename it, more |
+| drag a floating pane's upper edge, or its right or lower one | move it, or resize it |
+
+The bar with the tabs is only there when there are several. A tab that rang is yellow. Floating panes lie over the
+others. Alt+F hides and shows them, apart from those that you pin.
+
+New panes and tabs start in the folder of the one you are in. A pane closes when its shell ends. Closing one in which
+something still runs takes the key twice, and the menu says what would end.
+
+The keys are [Zellij's](default-keybinds.md#panes-and-tabs). After the first one, the last row says what the others
+do. When Zellij itself runs in a pane, these keys go to Zellij. Ctrl+G gives all keys to the program until you press it again.
+
+## Closing a window
+
+**Closing a window ends nothing.** Everything in it goes on, and when you open rutty again the window is back as it was:
+tabs, panes, what was written, and the programs, which did not notice. If several were closed, all of them come back. If
+none was, you get a new one. Only the end of its shell ends a pane: type `exit` or Ctrl+D.
+
+`rutty --new-window`, `-e` and `--working-directory` always open a new one.
+
+A pane can also move to another window while its program runs: from the menu, or with Ctrl+O, M into one of its own.
+
+This is the work of a small process, `rutty --keeper`. It does nothing while there are windows, needs about 2 MB, and ends
+with the last pane. It also catches what is left when a window crashes. Then the last second of what was written may be
+missing.
+
+When the computer is switched off, programs end. What comes back then is up to you:
+
+    "restore": "layout"
+
+| | After the computer was off |
+| --- | --- |
+| `"layout"`, the default | the same windows, tabs and panes, with new shells in the same folders |
+| `"text"` | and what was written in them, which is kept on disk for that, in `~/.local/state/rutty` |
+| `"off"` | nothing |
+
+The keeper needs Linux.
+
 ## A lot of output at once
 
-    "output": { "mode": "live", "fps": "vsync" }
+    "output": { "mode": "auto", "fps": "vsync" }
 
-or `--output` and `--fps`. `NextOutputMode` (Ctrl+Shift+M) switches the mode in a running window; the title shows it.
+or `--output` and `--fps`. `NextOutputMode` (Ctrl+Shift+M) switches the mode of a pane, as does its menu. `fps` is for
+all panes together.
 
 | Mode | A big dump | Scrolled back |
 | --- | --- | --- |
+| `auto`, the default | drawn as it streams, at `fps`; 10 times a second [while the computer is busy](#while-the-computer-is-busy) | text stays put until it leaves the scrollback |
 | `live` | drawn as it streams, at `fps` | text stays put until it leaves the scrollback |
 | `jump` | skipped, straight to the end (twice a second if it never pauses) | same |
 | `log` | drawn as it streams, at `fps` | text stays put for good: when the scrollback is full the program waits, and carries on as you scroll down. Shift+End or typing catches up at once |
 
 `fps` is `"vsync"`, a multiple such as `"2x"`, a number, or `"uncapped"`. Nothing is drawn
 when nothing changes, whatever it says. Unfocused windows never outrun the display.
+
+## While the computer is busy
+
+When programs have to wait for a processor, as in a build on all cores, the mode `auto` gets out of their way. It reads
+and keeps all output as always, so nothing is lost and no program waits for it, but draws at most 10 times a second, or
+`fps` if that is lower. Meanwhile a tire rolls from pothole to pothole in a corner. Typing and scrolling are drawn at
+full speed. The other modes do not change what they do. The tire is only drawn over the text, so it never ends up in
+what you copy. This moves it or turns it off:
+
+    "output": { "tire": "top-right" } // or "bottom-right", "top-left", "bottom-left", "off"
+
+It goes by Linux's `/proc/pressure/cpu`, or by the number of running threads on systems without that. On a Mac it does
+nothing yet.
+
+## Finding errors
+
+| Key | Goes to |
+| --- | --- |
+| Ctrl+Shift+Up, Ctrl+Shift+Down | the error before, the next one |
+| Ctrl+Shift+PageUp, Ctrl+Shift+PageDown | the command before, the next one |
+| Shift+End, or typing | the end |
+
+This works while a build is still running: the text stays where it is, and output goes on below. The top right
+corner says how many errors the command has, or which one you are at, as in `‹ 2 of 5 ›`. A click on an arrow goes there.
+
+Errors are what compilers, linkers, test runners and crashed programs report as such, and commands that fail, other than
+by Ctrl+C. rutty knows the latter only from shells that tell it (`OSC 133`), as bash and zsh do on Fedora. It goes by how
+the text looks, so now and then it stops at a line that is none, or misses one.
+
+Lines with errors are red. Only the drawing changes, not the text or what you copy, and text with a color of its own
+keeps it. The colors default to your red; all of this is optional:
+
+    "errors": { "highlight": true, "foreground": "#ff5555", "background": "#402020", "arrows": true }
+
+Without `highlight` and `arrows` the keys work all the same.
 
 ## Ligatures
 
@@ -173,12 +274,12 @@ of the last 5 commands**, however long. Once a long command is no longer among t
     "scrolling": { "history": 10000, "commands": 5, "memory": 256 }
 
 `history` is the number of lines to keep in any case. `"commands": 0` keeps only those, uncompressed. `memory` is the most that
-may be used, in MB; when it is full, the oldest lines go even so, which takes millions of lines of ordinary text.
+may be used, in MB, by all panes of all windows together; when it is full, the oldest lines go even so, which takes millions of lines of ordinary text.
 When less than an eighth of the computer's memory is free, commands get 32 MB at most.
 
 A command starts where the shell says so (OSC 133, which fish sends by itself), or else when you
 press Enter at the shell. What you do on another computer over SSH is one command, `ssh`, unless the
-shell there says where its own start. A window that runs a program without a shell counts as one command.
+shell there says where its own start. A pane that runs a program without a shell counts as one command.
 
 A line that scrolls away is stored with 1, 4 or 8 bytes per character, depending on what is in it:
 plain ASCII takes 1, colours take 8. What is further back than the newest 1 MB is compressed (Zstandard) by another thread, which
@@ -191,6 +292,8 @@ Changing the width of a window wraps all of it anew: a third of a second for a f
 | 100,000 lines, all coloured, `"commands": 0` | 87 MB |
 | one command of 300 MB, random text | about 200 MB |
 | one command of 150 MB, a system log | about 70 MB more than idle |
+
+A pane more costs about 0.1 MB, and one in a closed window less, since all of its text is compressed.
 
 (`scrolling.compact` of 0.1.3 is gone; it is ignored if your settings still have it.)
 

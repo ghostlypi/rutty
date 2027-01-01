@@ -15,6 +15,13 @@ nothing shows up and no running rutty is touched. They need `mutter`,
 `pipewire`, `python3-gobject` and, for one of them, `vulkan-validation-layers`. A graphics card is
 not needed.
 
+To rutty the computer never seems busy there, unless a test sets `s.busy`: `RUTTY_PRESSURE` names a file to
+read instead of `/proc/pressure/cpu`.
+
+They have no keeper, so that closing a window ends what is in it, unless a test passes `env=s.keep()`: that is one of the
+test's own, which ends with it. `RUTTY_KEEPER` says where its socket is, or `off`, and `RUTTY_VERSION` lets a rutty
+pass for another version, for testing updates.
+
     tests/window/run.py log_mode_waits_for_the_reader     # one of them
     KEEP=/tmp/a.ppm tests/window/run.py pictures_in_text  # and keep its picture
     RUTTY=/usr/bin/rutty tests/window/run.py              # another build

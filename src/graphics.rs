@@ -11,6 +11,7 @@
 //! Sixel images are like text everywhere: whatever is written over them replaces them there.
 use crate::flow::Flow;
 use crate::sixel;
+use rutty_term::save::{In, Out};
 use base64::Engine;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
@@ -105,6 +106,12 @@ pub struct Graphics {
     pub freed: Vec<u64>,
 }
 
+/// The GPU has the pictures of all panes, so no two may have the same.
+fn key() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 impl Graphics {
     pub fn new() -> Shared {
         use std::hash::{BuildHasher, Hasher};
@@ -123,6 +130,77 @@ impl Graphics {
             fresh: 0,
             freed: vec![],
         }))
+    }
+
+    /// Write it down. Images that the GPU has are missing, unless they were put back with `keep`.
+    pub fn save(&self, o: &mut Out) {
+        o.num(self.cell.0);
+        o.num(self.cell.1);
+        o.num(self.serial);
+        let images: Vec<_> = self.order.iter().filter_map(|id| Some((id, self.images.get(id)?))).filter(|i| i.1.data.is_some()).collect();
+        o.num(images.len());
+        for (id, i) in &images {
+            for n in [**id, i.number, i.w, i.h, i.replaceable as u32 | (i.sixel as u32) << 1] {
+                o.num(n);
+            }
+            o.bytes(i.data.as_deref().unwrap_or_default());
+        }
+        let kept: HashSet<u32> = images.iter().map(|i| *i.0).collect();
+        let placed: Vec<_> = self.placements.iter().filter(|p| kept.contains(&p.1.image)).collect();
+        o.num(placed.len());
+        for (uid, p) in placed {
+            o.num(*uid);
+            for n in [p.image, p.id, p.src[0], p.src[1], p.src[2], p.src[3], p.size[0], p.size[1], p.offset[0], p.offset[1], p.rows, p.z as u32] {
+                o.num(n);
+            }
+            o.maybe(p.at, |o, (l, c)| {
+                o.num(l as u32);
+                o.num(c as u32);
+            });
+            o.num(p.under_text as u64 | (p.alternate as u64) << 1);
+        }
+    }
+
+    pub fn load(&mut self, i: &mut In) -> Option<()> {
+        self.cell = (i.num()? as u32, i.num()? as u32);
+        self.serial = i.num()?;
+        for _ in 0..i.num()? {
+            let id = i.num()? as u32;
+            let (number, w, h, flags) = (i.num()? as u32, i.num()? as u32, i.num()? as u32, i.num()?);
+            let data = i.bytes()?.to_vec();
+            if data.len() as u64 == w as u64 * h as u64 * 4 {
+                self.images.insert(id, Image { key: key(), number, w, h, replaceable: flags & 1 != 0, sixel: flags & 2 != 0, data: Some(data) });
+                self.order.push_back(id);
+            }
+        }
+        for _ in 0..i.num()? {
+            let uid = i.num()?;
+            let mut n = [0; 12];
+            for n in &mut n {
+                *n = i.num()? as u32;
+            }
+            let at = i.maybe(|i| Some((i.num()? as u32 as i32, i.num()? as u32 as i32)))?;
+            let flags = i.num()?;
+            let [image, id, a, b, c, d, w, h, x, y, rows, z] = n;
+            self.placements.insert(uid, Placement { image, id, src: [a, b, c, d], size: [w, h], offset: [x, y], rows, z: z as i32, at, under_text: flags & 1 != 0, alternate: flags & 2 != 0 });
+        }
+        Some(())
+    }
+
+    /// All that the GPU may have.
+    pub fn keys(&self) -> Vec<u64> {
+        self.images.values().map(|i| i.key).collect()
+    }
+
+    /// The GPU's pictures that are in use.
+    pub fn taken(&self) -> Vec<u64> {
+        let used: HashSet<u32> = self.placements.values().map(|p| p.image).collect();
+        self.images.iter().filter(|i| i.1.data.is_none() && used.contains(i.0)).map(|i| i.1.key).collect()
+    }
+
+    /// Take one back from there.
+    pub fn keep(&mut self, key: u64, data: Vec<u8>) {
+        self.images.values_mut().filter(|i| i.key == key && i.w as usize * i.h as usize * 4 == data.len()).for_each(|i| i.data = Some(data.clone()));
     }
 
     fn next(&mut self) -> u64 {
@@ -245,7 +323,7 @@ impl Graphics {
             total -= self.images.get(&old).map_or(0, size);
             self.drop_image(old);
         }
-        let key = self.next();
+        let key = key();
         self.images.insert(id, Image { key, number, w, h, replaceable, sixel: false, data: Some(data) });
         self.order.push_back(id);
     }
@@ -676,6 +754,16 @@ fn watched(b: &[u8]) -> Option<Option<usize>> {
 impl<R: Read> Filter<R> {
     pub fn new(pty: R, flow: Arc<Flow>, shared: Shared, reply: Box<dyn Fn(String) + Send>) -> Self {
         Filter { pty, flow, room: 0, shared, reply, held: vec![], apc: None, sixel: None, partial: None, alternate: false, ready: vec![] }
+    }
+
+    /// Nothing is cut off in the middle.
+    pub fn idle(&self) -> bool {
+        self.held.is_empty() && self.apc.is_none() && self.sixel.is_none() && self.partial.is_none() && self.ready.is_empty()
+    }
+
+    /// The terminal shows the alternate screen already, or not.
+    pub fn start_at(&mut self, alternate: bool) {
+        self.alternate = alternate;
     }
 
     fn process(&mut self, mut b: &[u8], out: &mut Vec<u8>) {

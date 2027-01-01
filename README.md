@@ -35,8 +35,17 @@ We use a combination of Rust + Vulkan to help squeeze graphics and cpu performan
 
 Why not? rutty comes with a built-in viewer which supports pictures and also motion pictures! It's so fast even pictures can't slow us down: rutty with pictures still outruns Alacritty without them (174 vs 120 MB/s of plain text).
 
+#### Where are my tabs and panes?
+Built in, with the mouse or with Zellij's keys: split, drag, zoom, float. Close the window and nothing ends. Open rutty again and everything is back, your build still running.
+
+#### What if my build needs every core?
+Then it gets them. While programs wait for a processor, rutty keeps reading everything but draws only 10 times a second, and a tire rolls from pothole to pothole in the corner. Typing and scrolling stay quick.
+
+#### Where did my build go wrong?
+Ctrl+Shift+Up takes you there, even while it is still running. Errors are red, and the corner says how many there are.
+
 #### What if I just have to deal with verbose processes?
-rutty can jump ahead to the end of a dump and let you scroll back to investigate your logs after the fact, rather than drawing every line on the way. Ctrl+Shift+M switches between the `live`, `jump` and `log` modes.
+rutty can jump ahead to the end of a dump and let you scroll back to investigate your logs after the fact, rather than drawing every line on the way. Ctrl+Shift+M switches between the `auto`, `live`, `jump` and `log` modes.
 
 ## Installing
 

@@ -1,5 +1,5 @@
 """A hidden screen with a keyboard and a mouse, and rutty on it. Stops only what it started."""
-import os, re, shutil, signal, statistics, subprocess, tempfile, time
+import os, re, shutil, signal, statistics, subprocess, tempfile, threading, time
 
 import gi
 
@@ -9,9 +9,10 @@ from gi.repository import Gio, GLib
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RUTTY = os.path.abspath(os.environ.get("RUTTY", ROOT + "/target/release/rutty"))
 SHIFT, CTRL, ALT = 42, 29, 56
-KEYS = {"Home": 102, "End": 107, "PageUp": 104, "PageDown": 109, "Return": 28, "Up": 103, "Left": 105, "Tab": 15, "Escape": 1}
+SHIFTED = {">": ".", "_": "-", ":": ";", "\"": "'"}
+KEYS = {"Home": 102, "End": 107, "PageUp": 104, "PageDown": 109, "Return": 28, "Up": 103, "Down": 108, "Left": 105, "Right": 106, "Tab": 15, "Escape": 1}
 KEYS.update({c: start + i for start, row in ((2, "1234567890-="), (16, "qwertyuiop[]"), (30, "asdfghjkl;'"), (44, "zxcvbnm,./"), (57, " ")) for i, c in enumerate(row)})
-LEFT = 272
+LEFT, RIGHT = 272, 273
 
 
 class Screen:
@@ -19,12 +20,20 @@ class Screen:
         # Short, because sockets have to fit in 108 bytes.
         self.dir = tempfile.mkdtemp(prefix="rt-")
         self.children = []
+        self.busy = self.gone = False
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("ZELLIJ", "WAYLAND_", "DISPLAY", "RUTTY"))}
         home = {f"XDG_{k}_HOME": f"{self.dir}/{k.lower()}" for k in ("CONFIG", "CACHE", "DATA", "STATE")}
         # Nobody's own settings, shell greeting or sessions.
         self.env.update(home, HOME=self.dir, SHELL="/bin/sh", WAYLAND_DISPLAY=os.path.basename(self.dir))
         for d in home.values():
             os.mkdir(d)
+        # How busy the computer is, for all rutty knows: the tests must not depend on it.
+        self.env["RUTTY_PRESSURE"] = self.path("pressure")
+        # Nobody's own sessions. Tests of the keeper give it a place.
+        self.env["RUTTY_KEEPER"] = "off"
+        self.pressure(0)
+        self.waiting = threading.Thread(target=self._waiting, daemon=True)
+        self.waiting.start()
         bus = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env, text=True)
         self.children.append(bus)
         self.env["DBUS_SESSION_BUS_ADDRESS"] = bus.stdout.readline().strip()
@@ -40,10 +49,43 @@ class Screen:
         # its keyboard appears later.
         until(self._connect, 10, "the keyboard and mouse")
 
+    def _waiting(self):
+        total = 0
+        while not self.gone:
+            total += 50_000 * self.busy
+            self.pressure(total)
+            time.sleep(0.05)
+
     def __enter__(self):
         return self
 
+    def keep(self):
+        """Give this screen's windows a keeper of their own. Returns what they need for it."""
+        return {"RUTTY_KEEPER": self.path("keeper")}
+
+    def windows(self):
+        """Those that rutty opened by itself on this screen."""
+        ours = f"RUTTY_KEEPER={self.path('keeper')}".encode()
+        args = lambda pid: read(f"/proc/{pid}/cmdline").split(b"\0")
+        return [int(pid) for pid in os.listdir("/proc") if pid.isdigit() and {b"--window", b"--new-window"} & set(args(pid)) and ours in environment(pid)]
+
+    def end_keeper(self, how=signal.SIGTERM):
+        pid = int(read(self.path("keeper.lock")) or 0)
+        if pid and b"--keeper" in read(f"/proc/{pid}/cmdline"):
+            os.kill(pid, how)
+            until(lambda: b"--keeper" not in read(f"/proc/{pid}/cmdline"), 5, "the keeper to end")
+
     def __exit__(self, *_):
+        self.gone = True
+        self.waiting.join()
+        ours = [p for p in self.children if p.args[0] == RUTTY]
+        for p in ours:
+            if p.poll() is None:  # or they would start another keeper
+                p.kill()
+                p.wait()
+        for pid in self.windows():
+            os.kill(pid, signal.SIGKILL)
+        self.end_keeper()
         for p in reversed(self.children):
             if p.poll() is None:
                 p.terminate()
@@ -57,6 +99,13 @@ class Screen:
     def path(self, name):
         return f"{self.dir}/{name}"
 
+    def pressure(self, total):
+        """Programs have waited for a processor for this many microseconds."""
+        # In place, since rutty keeps it open, like the real one.
+        fd = os.open(self.path("pressure"), os.O_WRONLY | os.O_CREAT, 0o600)
+        os.pwrite(fd, b"some avg10=0.00 avg60=0.00 avg300=0.00 total=%012d\n" % total, 0)
+        os.close(fd)
+
     def write(self, name, text):
         open(self.path(name), "wb").write(text if isinstance(text, bytes) else text.encode())
         return self.path(name)
@@ -64,7 +113,7 @@ class Screen:
     def rutty(self, *args, config="", env={}, debug=False):
         """`debug`: what it says to the compositor ends up in rutty.log."""
         conf = self.write("config.toml", config)
-        log = open(self.path("rutty.log"), "w")
+        log = open(self.path("rutty.log"), "w")  # no longer that of the last one
         env = {**self.env, **env, **({"WAYLAND_DEBUG": "1"} if debug else {})}
         p = subprocess.Popen([RUTTY, "--config", conf, *args], stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env)
         self.children.append(p)
@@ -120,15 +169,22 @@ class Screen:
 
     def type(self, text):
         for c in text:
-            self.key(*([SHIFT] if c.isupper() else []), "Return" if c == "\n" else c.lower())
+            self.key(*([SHIFT] if c.isupper() or c in SHIFTED else []), "Return" if c == "\n" else SHIFTED.get(c, c.lower()))
 
     def move(self, x, y):
         self._input("NotifyPointerMotionAbsolute", GLib.Variant("(sdd)", (self.pointer, float(x), float(y))))
         time.sleep(0.03)
 
-    def button(self, down):
-        self._input("NotifyPointerButton", GLib.Variant("(ib)", (LEFT, down)))
+    def button(self, down, which=LEFT):
+        self._input("NotifyPointerButton", GLib.Variant("(ib)", (which, down)))
         time.sleep(0.03)
+
+    def click(self, x, y, which=LEFT, times=1):
+        self.move(x, y)
+        for _ in range(times):
+            self.button(True, which)
+            self.button(False, which)
+        time.sleep(0.15)
 
     def drag(self, *points):
         self.move(*points[0])
@@ -175,6 +231,13 @@ def read(path):
         return open(path, "rb").read()
     except FileNotFoundError:
         return b""
+
+
+def environment(pid):
+    try:
+        return read(f"/proc/{pid}/environ").split(b"\0")
+    except PermissionError:  # somebody else's
+        return []
 
 
 def pss(p):

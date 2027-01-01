@@ -2,7 +2,7 @@
 use crate::config::dim;
 use crate::font::{Fonts, Piece, Tile};
 use crate::graphics::{Tag, parse_tag};
-use rutty_term::{Color, Listener, Point, Span as Selected, Term, attr};
+use rutty_term::{Color, Listener, Number, Point, Span as Selected, Term, attr};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use unicode_segmentation::UnicodeSegmentation;
@@ -88,10 +88,12 @@ pub struct Atlas {
     pub uploads: Vec<Upload>,
     pub bytes: Vec<u8>,
     full: bool,
+    /// Another number each time it starts over: slots then mean other glyphs.
+    pub age: u64,
 }
 
 impl Atlas {
-    fn new(cell: (usize, usize)) -> Self {
+    pub fn new(cell: (usize, usize)) -> Self {
         let fit = |s: usize| {
             let (c, r) = ((s / cell.0).min(256), (s / cell.1).min(256));
             (c as u32, (c * r) as u32)
@@ -111,7 +113,22 @@ impl Atlas {
             uploads: vec![],
             bytes: vec![],
             full: false,
+            age: 0,
         }
+    }
+
+    fn restart(&mut self, cell: (usize, usize)) {
+        *self = Atlas { age: self.age + 1, ..Atlas::new(cell) };
+    }
+
+    /// For the window's own text, in the regular font or bold.
+    pub fn letter(&mut self, fonts: &mut Fonts, c: char, bold: bool, cells: usize) -> u32 {
+        if c == ' ' { 0 } else { self.get(fonts, c, bold as usize, cells, None) }
+    }
+
+    /// Glyphs of another size.
+    pub fn reset(&mut self, cell: (usize, usize)) {
+        self.restart(cell);
     }
 
     #[inline]
@@ -237,6 +254,14 @@ pub struct Screen {
     /// None while nothing is being composed.
     pub compose: Option<Compose>,
     composed: Option<Compose>,
+    /// How lines with errors look, see `Config::errors`, and the one that was jumped to.
+    pub errors: Option<[u32; 3]>,
+    pub error: Option<Number>,
+    told: (Option<[u32; 3]>, Option<Number>),
+    /// Something to say at the right end of a row, over what is there.
+    pub note: Option<(usize, String)>,
+    noted: Option<(usize, String)>,
+    bytes: Vec<u8>,
     /// Row and column of the program's cursor: a ligature there shows its characters.
     pub cursor: Option<(usize, usize)>,
     split: Option<(usize, usize)>,
@@ -247,6 +272,8 @@ pub struct Screen {
     /// The composing cursor's column.
     pub compose_col: Option<usize>,
     all: bool,
+    /// Of the glyphs in `cells`.
+    pub age: u64,
 }
 
 struct Ctx<'a, L> {
@@ -295,18 +322,47 @@ impl Screen {
             compose: None,
             composed: None,
             compose_col: None,
+            errors: None,
+            error: None,
+            told: (None, None),
+            note: None,
+            noted: None,
+            bytes: vec![],
             cursor: None,
             split: None,
             joins: vec![],
             runs: vec![],
             key: Default::default(),
             all: true,
+            age: 0,
         }
     }
 
     pub fn reset_glyphs(&mut self, cell: (usize, usize)) {
-        self.atlas = Atlas::new(cell);
+        self.atlas.restart(cell);
         self.all = true;
+    }
+
+    /// `update` with an atlas that several have in common. Call it again for all whose `age` is not the
+    /// atlas' afterwards: it was full and has started over.
+    pub fn update_in<L: Listener>(&mut self, atlas: &mut Atlas, term: &mut Term<L>, palette: &[u32; 269], fonts: &mut Fonts) -> Option<(usize, usize)> {
+        let old = self.age != atlas.age;
+        self.all |= old;
+        std::mem::swap(&mut self.atlas, atlas);
+        let mut changed = self.update(term, palette, fonts);
+        std::mem::swap(&mut self.atlas, atlas);
+        if old {
+            self.spans.fill((0, self.cols as u16));
+            self.stale.fill(0xff);
+            changed = Some((0, self.rows));
+        }
+        self.age = atlas.age;
+        changed
+    }
+
+    /// All of it is new to whoever draws it.
+    pub fn forget(&mut self) {
+        self.stale.fill(0xff);
     }
 
     /// Pull changes from the terminal. Returns the changed rows as `first..last+1`.
@@ -330,6 +386,22 @@ impl Screen {
         let mut far = false;
         all |= term.changes(|r| if r < 1024 { damaged[r / 64] |= 1 << (r % 64) } else { far = true });
         all |= far;
+        if self.told != (self.errors, self.error) {
+            self.told = (self.errors, self.error);
+            all = true;
+        }
+        if self.errors.is_some() && !all {
+            // What comes later in a line can make all of it an error.
+            for r in (1..rows.min(1024)).rev().filter(|r| term.wrapped(*r as i32 - term.offset() as i32 - 1)) {
+                damaged[(r - 1) / 64] |= (damaged[r / 64] >> (r % 64) & 1) << ((r - 1) % 64);
+            }
+        }
+        if self.note != self.noted {
+            for r in [&self.note, &self.noted].into_iter().flatten().map(|n| n.0) {
+                if r < 1024 { damaged[r / 64] |= 1 << (r % 64) } else { all = true }
+            }
+            self.noted = self.note.clone();
+        }
 
         if self.cursor != self.split {
             for r in [self.cursor, self.split].into_iter().flatten().map(|c| c.0) {
@@ -373,7 +445,7 @@ impl Screen {
         let mut range: Option<(usize, usize)> = None;
         let mut row = std::mem::take(&mut self.row);
         // Neighbors mostly look the same.
-        let mut style = None;
+        let (mut style, mut shown) = (None, None);
         let (mut fg0, mut bg0, mut f) = (0, 0, 0);
         for r in (0..self.rows).filter(|r| want(*r)) {
             let line = r as i32 - offset;
@@ -383,11 +455,24 @@ impl Screen {
             self.runs.clear();
             let mut run = NO_RUN;
             let mut prev = 0;
+            let error = self.errors.filter(|_| term.is_error(line, &mut self.bytes)).map(|[fg, bg, here]| {
+                let first = self.error.map_or(i64::MAX, |n| n as i64 - term.top() as i64);
+                let ours = (first..=line as i64).contains(&(line as i64)) && line as i64 - first < 16 && (first as i32..line).all(|l| term.wrapped(l));
+                (fg, if ours { here } else { bg })
+            });
+            if error != shown {
+                (style, shown) = (None, error);
+            }
             for (c, &cell) in row.iter().enumerate() {
                 if style != Some(cell.style_bits()) {
                     style = Some(cell.style_bits());
                     let (a, b, attrs) = term.look(cell);
                     (fg0, bg0, f) = (ctx.color(a, attrs & attr::DIM != 0, 256), ctx.color(b, false, 257), attrs);
+                    if let Some((fg, bg)) = error {
+                        // What has a color of its own keeps it.
+                        fg0 = if a == Color::Default { fg } else { fg0 };
+                        bg0 = if b == Color::Default { bg } else { bg0 };
+                    }
                     if f & attr::INVERSE != 0 {
                         std::mem::swap(&mut fg0, &mut bg0);
                     }
@@ -445,6 +530,18 @@ impl Screen {
             }
             if composing {
                 self.overlay(&row, ctx.color(Color::Default, false, 256), ctx.color(Color::Default, false, 257), fonts);
+            }
+            if let Some((_, text)) = self.note.as_ref().filter(|n| n.0 == r)
+                && let Some(start) = self.cols.checked_sub(text.chars().count())
+            {
+                let (fg, bg) = (ctx.color(Color::Default, false, 257), ctx.color(Color::Default, false, 256));
+                for (i, c) in text.chars().enumerate() {
+                    let glyph = if c == ' ' { 0 } else { self.atlas.get(fonts, c, 0, 1, None) };
+                    self.line[start + i] = Cell([glyph, fg, bg, fg]);
+                }
+                if start > 0 && row.get(start).is_some_and(|c| c.is_spacer()) {
+                    self.line[start - 1].0[0] &= !0x1ffff; // half of a wide character
+                }
             }
             self.text[r].clear();
             if !self.tags[r].is_empty() {
@@ -601,6 +698,49 @@ mod tests {
         s.reset_glyphs((fonts.m.w, fonts.m.h));
         s.update(&mut term, &palette, &mut fonts);
         assert!(joined(&s, "=>=>").is_empty());
+    }
+
+    #[test]
+    fn a_note_leaves_no_trace() {
+        let mut fonts = Fonts::new("monospace", 16.0).unwrap();
+        let mut term = Term::new(Default::default(), Size { cols: 11, lines: 3 }, ());
+        let palette = std::array::from_fn(|i| i as u32);
+        let mut s = Screen::new((fonts.m.w, fonts.m.h));
+        Parser::new().advance(&mut term, "ab漢漢漢漢x".as_bytes());
+        s.update(&mut term, &palette, &mut fonts);
+        let before = s.cells.clone();
+        s.note = Some((0, " ‹ 2/5 › ".into()));
+        assert_eq!(s.update(&mut term, &palette, &mut fonts), Some((0, 1)));
+        assert_eq!((0..11).map(|i| (s.cells[i].0[0] & 0xffff != 0) as u8).collect::<Vec<_>>(), [1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0]);
+        s.note = None;
+        s.update(&mut term, &palette, &mut fonts);
+        assert!(s.cells == before);
+    }
+
+    #[test]
+    fn errors_stand_out() {
+        let mut fonts = Fonts::new("monospace", 16.0).unwrap();
+        let mut term = Term::new(Default::default(), Size { cols: 12, lines: 5 }, ());
+        let palette = std::array::from_fn(|i| i as u32);
+        let mut s = Screen::new((fonts.m.w, fonts.m.h));
+        let mut parser = Parser::new();
+        s.errors = Some([1000, 1001, 1002]);
+        parser.advance(&mut term, b"fine\r\na/long.c:10:");
+        s.update(&mut term, &palette, &mut fonts);
+        let look = |s: &Screen, r: usize, c: usize| (s.cells[r * 12 + c].0[1], s.cells[r * 12 + c].0[2]);
+        assert_eq!(look(&s, 1, 0), (256, 257));
+        // The rest comes, and the row above it is part of the same.
+        parser.advance(&mut term, b" \x1b[32merror\x1b[0m: no\r\nfine");
+        s.update(&mut term, &palette, &mut fonts);
+        assert_eq!([look(&s, 0, 0), look(&s, 1, 0), look(&s, 2, 9), look(&s, 3, 0)], [(256, 257), (1000, 1001), (1000, 1001), (256, 257)]);
+        assert_eq!(look(&s, 1, 11).1, 1001);
+        assert_eq!(look(&s, 2, 2), (2, 1001), "a color of its own");
+        s.error = Some(1);
+        s.update(&mut term, &palette, &mut fonts);
+        assert_eq!([look(&s, 0, 0).1, look(&s, 1, 0).1, look(&s, 2, 0).1, look(&s, 3, 0).1], [257, 1002, 1002, 257]);
+        (s.errors, s.error) = (None, None);
+        s.update(&mut term, &palette, &mut fonts);
+        assert_eq!(look(&s, 1, 0), (256, 257));
     }
 
     #[test]

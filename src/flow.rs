@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
+    /// Like `Live`, but only ten times a second while programs wait for a processor.
+    Auto,
     /// Draw it as it streams, at the configured rate.
     Live,
     /// Skip to the end of a big dump; what went by is in the scrollback.
@@ -17,7 +19,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const NAMES: [(&str, Mode); 3] = [("live", Mode::Live), ("jump", Mode::Jump), ("log", Mode::Log)];
+    pub const NAMES: [(&str, Mode); 4] = [("auto", Mode::Auto), ("live", Mode::Live), ("jump", Mode::Jump), ("log", Mode::Log)];
 
     pub fn parse(s: &str) -> Option<Mode> {
         Self::NAMES.iter().find(|n| n.0 == s).map(|n| n.1)
@@ -27,7 +29,7 @@ impl Mode {
     }
     pub fn next(self) -> Mode {
         let at = Self::NAMES.iter().position(|n| n.1 == self).unwrap_or(0);
-        Self::NAMES[(at + 1) % 3].1
+        Self::NAMES[(at + 1) % 4].1
     }
 }
 
