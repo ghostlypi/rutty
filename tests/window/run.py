@@ -139,8 +139,36 @@ def scrolls_back_and_forth(s):
 
 @test
 def history_has_its_limit(s):
-    p = s.picture(*python(NUMBERED % 5000), config="[scrolling]\nhistory = 1000", do=lambda: s.key(SHIFT, "Home"))
+    p = s.picture(*python(NUMBERED % 5000), config="[scrolling]\nhistory = 1000\ncommands = 0", do=lambda: s.key(SHIFT, "Home"))
     same(number(p, 0), 5000 - 29 - 1000, "oldest line")
+
+
+# A shell that types for itself would not do: what counts is Enter while the shell is waiting.
+SHELL = """[scrolling]\nhistory = 1000\n[terminal.shell]\nprogram = "bash"\nargs = ["--norc", "--noprofile"]"""
+
+
+def run_at_shell(s, *commands):
+    for c in commands:
+        s.type(c + "\n")
+        time.sleep(0.6)
+
+
+@test
+def long_commands_are_kept_whole(s):
+    s.write("n", NUMBERED.replace("time.sleep(60)", "") % 5000)
+
+    def oldest(*more):
+        def do():
+            run_at_shell(s, "python3 n", *more)
+            s.key(SHIFT, "Home")
+            s.key(SHIFT, "PageDown")
+
+        return number(s.picture("--working-directory", s.dir, config=SHELL, after=3000 + 700 * len(more), do=do), 0)
+
+    assert oldest() in range(25, 31), "the start of a long command is gone"
+    assert oldest("echo b", "echo c", "echo d", "echo e") in range(25, 31), "the fifth last command is not whole"
+    got = oldest("echo b", "seq 40", "seq 40", "seq 40", "seq 40", "seq 40")
+    assert got and 4000 < got < 4500, f"an old command is still whole, or too little is left: {got}"
 
 
 @test
@@ -493,13 +521,14 @@ def floods(s):
 @measure
 def memory_limits(s):
     """Idle: rutty's own memory. Its share of the graphics libraries is 12 to 20 MB more, depending on
-    how many other programs use them. In a flood: everything, 64 MB by the project's own rule."""
+    how many other programs use them. In a flood: everything, 64 MB by the project's own rule, when
+    only a number of lines is kept. All 300 MB of a command that is kept whole may take 256."""
     r = {}
     # The very first start on a computer keeps 6 MB more: the driver is compiling its shaders.
     s.rutty("-e", "sleep", "1").wait(10)
-    for history, limit in ((10_000, 64), (100_000, 95)):
+    for history, commands, limit in ((10_000, 0, 64), (100_000, 0, 95), (10_000, 5, 256)):
         cat = " ".join(floods(s) * 3)
-        p = s.rutty("-e", "sh", "-c", f"sleep 1.5; cat {cat}; echo > {s.path('done')}; sleep 60", config=f"[scrolling]\nhistory = {history}")
+        p = s.rutty("-e", "sh", "-c", f"sleep 1.5; cat {cat}; echo > {s.path('done')}; sleep 60", config=f"[scrolling]\nhistory = {history}\ncommands = {commands}")
         time.sleep(1.2)
         idle, total, peak = own(p), pss(p), 0
         while not os.path.exists(s.path("done")):
@@ -510,9 +539,9 @@ def memory_limits(s):
         p.wait()
         os.remove(s.path("done"))
         assert idle <= 14, f"{idle:.1f} MB idle"
-        assert peak <= limit, f"{peak:.1f} MB at most with {history} lines, and {limit} allowed"
+        assert peak <= limit, f"{peak:.1f} MB at most with {history} lines and {commands} commands, and {limit} allowed"
         # Without the libraries, so that it compares with other days.
-        r[f"at most, {history} lines"] = peak - total + idle
+        r["at most, a whole command" if commands else f"at most, {history} lines"] = peak - total + idle
     return "MB", False, {"idle": idle, **r}
 
 

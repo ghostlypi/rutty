@@ -25,7 +25,7 @@ the terminal contains, a function in `run.py` if it is about the window.
 
 Measuring keeps this computer's best results in `target/ci/best.json` and fails when one gets 15 %
 worse. Delete that file after a change that is meant to cost something. The limits on memory (14 MB
-idle without the graphics libraries, 64 in a flood with them, 95 with 100,000 lines of history) and on
+idle without the graphics libraries, 64 in a flood with them, 95 with 100,000 lines of history, 256 for a command of 300 MB that is kept whole) and on
 idling (no frames, no processor time) are fixed.
 
 `tests/fonts` has the ASCII part of [Fira Code](https://github.com/tonsky/FiraCode) (`OFL.txt` is its license), for

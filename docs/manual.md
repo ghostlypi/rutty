@@ -60,7 +60,7 @@ Example:
       "gpu": "auto", // the display's GPU; or "integrated" / "discrete" (rutty only)
       "font": { "size": 12, "normal": { "family": "JetBrains Mono" } },
       "window": { "padding": { "x": 6 }, "dimensions": { "columns": 200, "lines": 50 } },
-      "scrolling": { "history": 10000 }, // lines, at most 100000; see Memory
+      "scrolling": { "history": 10000, "commands": 5 }, // lines, at most 100000; see Memory
       "output": { "mode": "live", "fps": "vsync" }, // rutty only; see below
       "viewer": { "decode": "auto", "volume": 100, "loop": false }, // for rutty-view
       "terminal": { "shell": { "program": "/bin/bash", "args": ["-i", "-c", "zellij"] } },
@@ -178,20 +178,38 @@ with Kitty graphics too.
 
 ## Memory
 
+The history grows with what you run. It keeps the last 10,000 lines, and beyond that **all of the output
+of the last 5 commands**, however long. Once a long command is no longer among those, its memory is given back.
+
+    "scrolling": { "history": 10000, "commands": 5, "memory": 256 }
+
+`history` is the number of lines to keep in any case. `"commands": 0` keeps only those, uncompressed. `memory` is the most that
+may be used, in MB; when it is full, the oldest lines go even so, which takes millions of lines of ordinary text.
+
+A command starts where the shell says so (OSC 133, which fish sends by itself), or else when you
+press Enter at the shell. What you do on another computer over SSH is one command, `ssh`, unless the
+shell there says where its own start. A window that runs a program without a shell counts as one command.
+
 A line that scrolls away is stored with 1, 4 or 8 bytes per character, depending on what is in it:
-plain ASCII takes 1, colours take 8. Nothing is lost, and a long history does not slow output down.
+plain ASCII takes 1, colours take 8. What is further back than the newest 1 MB is compressed (LZ4) by another thread,
+most logs to a tenth or less of their size. Nothing is lost, and a long history does not slow output down.
+Changing the width of a window wraps all of it anew: a third of a second for a few million lines.
 
 | After a flood of text | Memory |
 | --- | --- |
-| 10,000 lines of history | 35 to 39 MB |
-| 100,000 lines, all coloured | 87 MB |
+| 10,000 lines, `"commands": 0` | 35 to 39 MB |
+| 100,000 lines, all coloured, `"commands": 0` | 87 MB |
+| one command of 300 MB, random text | about 200 MB |
+| one command of 150 MB, a system log | about 70 MB more than idle |
 
-This is rutty's own history. Zellij keeps one for each of its panes. (`scrolling.compact` of 0.1.3 is
+The bundled Zellij does the same for each of its panes, and takes these settings from the window that started
+the session. There, `memory` is for all panes together, and `scroll_buffer_size` in Zellij's own settings wins over
+`history`. Inside Zellij only its history is in use; rutty's stays empty. (`scrolling.compact` of 0.1.3 is
 gone; it is ignored if your settings still have it.)
 
 ## Bundled Zellij
 
-Inside rutty, `zellij` runs a copy that ships with it: 0.46.2 plus the output modes and frame rate above and a fix for floating panes
+Inside rutty, `zellij` runs a copy that ships with it: 0.46.2 plus the output modes, frame rate and history above and a fix for floating panes
 drifting away from the mouse when dragged into a window edge (the branch `rutty` in `zellij/`). This is temporary,
 until a Zellij release has the fix. Outside rutty nothing changes.
 

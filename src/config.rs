@@ -138,6 +138,9 @@ pub struct Config {
     pub size: f32,
     pub shell: Option<(String, Vec<String>)>,
     pub history: usize,
+    /// Commands whose output is kept whole beyond that, and the memory it may take, in MB.
+    pub commands: usize,
+    pub memory: usize,
     pub graphemes: bool,
     /// Programs may read the clipboard.
     pub clipboard_read: bool,
@@ -264,6 +267,8 @@ impl Config {
             size: size.unwrap_or(if cfg!(target_os = "macos") { 12.0 } else { 11.25 }).clamp(4.0, 100.0) as f32,
             shell,
             history: int("scrolling.history", 10_000).min(100_000) as usize,
+            commands: int("scrolling.commands", 5).min(1000) as usize,
+            memory: int("scrolling.memory", 256).clamp(1, 64 << 10) as usize,
             clipboard_read,
             ligatures: get(t, "font.ligatures").and_then(Value::as_bool).unwrap_or(true),
             graphemes: get(t, "terminal.grapheme_clusters").and_then(Value::as_bool).unwrap_or(true),
@@ -333,6 +338,7 @@ mod tests {
             gpu = "discrete"
             [scrolling]
             history = 5000
+            commands = 7
             [terminal.shell]
             program = "/bin/bash"
             args = ["-c", "zellij"]
@@ -354,7 +360,7 @@ mod tests {
         assert_eq!((c.size, c.palette[257], c.palette[1]), (12.0, 0x1e1e1e, 0xc01c28));
         assert_eq!((c.palette[16], c.palette[231], c.palette[255]), (0, 0xffffff, 0xeeeeee));
         assert_eq!(c.gpu, Choice::Discrete);
-        assert_eq!(c.history, 5000);
+        assert_eq!((c.history, c.commands, c.memory), (5000, 7, 256));
         let b = &c.bindings[0];
         assert_eq!((b.key.as_str(), b.mods.shift, b.mods.ctrl), ("Enter", true, false));
         assert_eq!(b.action, Action::Chars("\x1b\r".into()));

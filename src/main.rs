@@ -185,6 +185,8 @@ impl Win {
 }
 
 struct App {
+    /// Something was typed since the last Enter.
+    typed: bool,
     /// What an input method is composing, and its cursor in it.
     preedit: Option<(String, Option<(usize, usize)>)>,
     /// Where the desktop thinks the cursor is, for the list of suggestions.
@@ -347,6 +349,7 @@ fn main() {
         seen_bytes: 0,
         title: String::new(),
         notice: None,
+        typed: false,
         preedit: None,
         ime_at: None,
         ime_on: false,
@@ -435,7 +438,13 @@ impl App {
         // Start the shell before finishing GPU setup; both take a while.
         let px = window.inner_size();
         let size = grid_size(px, &fonts, self.cfg.padding);
-        let term_cfg = TermConfig { history: self.cfg.history, graphemes: self.cfg.graphemes, sixel: true };
+        let term_cfg = TermConfig {
+            history: self.cfg.history,
+            commands: self.cfg.commands,
+            memory: self.cfg.memory << 20,
+            graphemes: self.cfg.graphemes,
+            sixel: true,
+        };
         let term = Arc::new(FairMutex::new(Term::new(term_cfg, size, self.proxy.clone())));
         self.shell_started = self.opts.command.is_none().then(Instant::now);
         let (prog, args) = match self.opts.command.take().or(self.cfg.shell.take()) {
@@ -455,6 +464,7 @@ impl App {
             env.insert("RUTTY_CONFIG".into(), f); // for rutty-view
         }
         env.insert("RUTTY_OUTPUT".into(), self.cfg.output.name().into()); // for the bundled Zellij
+        env.insert("RUTTY_SCROLLBACK".into(), format!("{} {} {}", self.cfg.history, self.cfg.commands, self.cfg.memory)); // too
         if let Some(p) = &mut self.published {
             p.set(self.cfg.fps, refresh_rate(&window));
             env.extend(p.path().map(|p| ("RUTTY_FPS_FILE".to_owned(), p.to_owned())));
@@ -703,9 +713,8 @@ impl App {
     fn update_flow(&self) {
         let Some(w) = &self.win else { return };
         let term = w.term.lock();
-        let back = term.offset();
-        let reading = self.cfg.output == Mode::Log && back > 0;
-        self.flow.set_room(reading.then(|| self.cfg.history.saturating_sub(back)), term.cols());
+        let reading = self.cfg.output == Mode::Log && term.offset() > 0;
+        self.flow.set_room(reading.then(|| term.room()), term.cols());
     }
 
     fn zoom(&mut self, points: f32) {
@@ -806,8 +815,15 @@ impl App {
 
     /// Send user input: also jumps to the bottom, clears the selection, restarts the blink.
     fn input(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let bytes = bytes.into();
+        // Something and then Enter, at the shell, is a command. Its output is kept together.
+        let entered = bytes.contains(&b'\r') && (self.typed || bytes.len() > 1);
+        self.typed = !bytes.is_empty() && !bytes.ends_with(b"\r") || self.typed && !bytes.contains(&b'\r');
         if let Some(w) = &self.win {
             let mut t = w.term.lock();
+            if entered && rutty_term::at_shell(&w.pty_file) {
+                t.entered();
+            }
             if t.offset() != 0 {
                 t.scroll(Scroll::Bottom);
                 w.window.request_redraw();
