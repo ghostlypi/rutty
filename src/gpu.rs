@@ -146,7 +146,26 @@ impl Choice {
 /// Limit the Vulkan loader to the driver of the GPU we want. Loading every driver is slow
 /// (llvmpipe pulls in LLVM) and wakes a sleeping discrete GPU.
 /// Call before any thread starts; returns whether the variable was set.
-pub fn restrict_drivers(choice: Choice) -> bool {
+pub fn restrict_drivers(_choice: Choice) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // Only errors, or MoltenVK prints pages.
+        let quiet = std::env::var_os(MOLTENVK_LOG).is_none();
+        if quiet {
+            // SAFETY: as below.
+            unsafe { std::env::set_var(MOLTENVK_LOG, "1") };
+        }
+        return quiet;
+    }
+    #[cfg(not(target_os = "macos"))]
+    restrict(_choice)
+}
+
+#[cfg(target_os = "macos")]
+const MOLTENVK_LOG: &str = "MVK_CONFIG_LOG_LEVEL";
+
+#[cfg(not(target_os = "macos"))]
+fn restrict(choice: Choice) -> bool {
     const VAR: &str = "VK_LOADER_DRIVERS_SELECT";
     let user_choice = [VAR, "VK_DRIVER_FILES", "VK_ICD_FILENAMES"];
     if user_choice.iter().any(|v| std::env::var_os(v).is_some()) {
@@ -192,6 +211,35 @@ pub fn restrict_drivers(choice: Choice) -> bool {
 pub fn unrestrict_drivers() {
     // SAFETY: only called from the main thread before the shell is spawned.
     unsafe { std::env::remove_var("VK_LOADER_DRIVERS_SELECT") };
+    #[cfg(target_os = "macos")]
+    unsafe { std::env::remove_var(MOLTENVK_LOG) };
+}
+
+/// The driver in the app, without a Vulkan loader in between: there is only one.
+#[cfg(target_os = "macos")]
+fn load() -> Result<Entry, String> {
+    let given = std::env::var_os("RUTTY_VULKAN_DRIVER").map(std::path::PathBuf::from);
+    let ours = || {
+        let dir = crate::mac::contents()?.join("Frameworks");
+        ["libvulkan_kosmickrisp.dylib", "libMoltenVK.dylib"].iter().map(|n| dir.join(n)).find(|p| p.is_file())
+    };
+    let Some(path) = given.or_else(ours) else {
+        // SAFETY: runs the initialisers of the Vulkan loader.
+        return unsafe { Entry::load() }.map_err(|e| format!("cannot load libvulkan: {e}"));
+    };
+    let fail = |e: libloading::Error| format!("cannot load {}: {e}", path.display());
+    // SAFETY: a Vulkan driver, whose entry point has this type. It is never unloaded.
+    unsafe {
+        let lib = Box::leak(Box::new(libloading::Library::new(&path).map_err(fail)?));
+        let get_instance_proc_addr = *lib.get::<vk::PFN_vkGetInstanceProcAddr>(b"vk_icdGetInstanceProcAddr\0").map_err(fail)?;
+        Ok(Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr }))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load() -> Result<Entry, String> {
+    // SAFETY: runs the initialisers of the Vulkan loader.
+    unsafe { Entry::load() }.map_err(|e| format!("cannot load libvulkan: {e}"))
 }
 
 /// Entry, instance and physical device: independent of the window, so it can run early.
@@ -204,7 +252,7 @@ pub struct Boot {
 impl Boot {
     pub fn new(display: RawDisplayHandle, choice: Choice) -> Result<Boot, String> {
         unsafe {
-            let entry = Entry::load().map_err(|e| format!("cannot load libvulkan: {e}"))?;
+            let entry = load()?;
             let app = vk::ApplicationInfo::default().application_name(c"rutty").api_version(vk::API_VERSION_1_3);
             let exts = ash_window::enumerate_required_extensions(display).map_err(|e| e.to_string())?;
             let info = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(exts);
@@ -315,6 +363,9 @@ impl Gpu {
             let mut exts = vec![khr::swapchain::NAME.as_ptr()];
             if incremental {
                 exts.push(khr::incremental_present::NAME.as_ptr());
+            }
+            if has(khr::portability_subset::NAME) {
+                exts.push(khr::portability_subset::NAME.as_ptr()); // MoltenVK: must be asked for if there
             }
             let prio = [1.0];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
@@ -516,6 +567,8 @@ impl Gpu {
         shot: Option<&str>,
         before_present: impl FnOnce(),
     ) -> R<bool> {
+        // Metal does not promise that an image still has what was drawn on it before.
+        let damage = damage.filter(|_| cfg!(not(target_os = "macos")));
         unsafe {
             let dev = &self.dev;
             let f = &mut self.frames[self.frame];

@@ -75,6 +75,12 @@ impl Rate {
     }
 }
 
+fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only asks.
+    let gone = || unsafe { libc::kill(pid as i32, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    pid as i32 > 0 && !gone()
+}
+
 /// The rate in use, in a file for the bundled Zellij to follow, whichever window it is in.
 pub struct Published {
     path: std::path::PathBuf,
@@ -83,12 +89,16 @@ pub struct Published {
 
 impl Published {
     pub fn new() -> Option<Published> {
-        let dir = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+        let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
+            Some(d) => std::path::PathBuf::from(d),
+            None if cfg!(target_os = "macos") => std::env::temp_dir(), // private to the user there
+            None => return None,
+        };
         // Left behind by windows that were killed.
         for e in std::fs::read_dir(&dir).ok()?.flatten() {
             let name = e.file_name();
             let pid = name.to_str().and_then(|n| n.strip_prefix("rutty-")?.strip_suffix(".fps")?.parse::<u32>().ok());
-            if pid.is_some_and(|p| !std::path::Path::new(&format!("/proc/{p}")).exists()) {
+            if pid.is_some_and(|p| !alive(p)) {
                 let _ = std::fs::remove_file(e.path());
             }
         }

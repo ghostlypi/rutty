@@ -68,6 +68,19 @@ const DEFAULTS: [(&str, &str, Action); 14] = [
     ("End", "Shift", Action::ScrollToBottom),
 ];
 
+/// Besides those, what everything on a Mac has.
+const MAC: [(&str, &str, Action); 6] = [
+    ("c", "Command", Action::Copy),
+    ("v", "Command", Action::Paste),
+    ("=", "Command", Action::IncreaseFontSize),
+    ("+", "Command", Action::IncreaseFontSize),
+    ("-", "Command", Action::DecreaseFontSize),
+    ("0", "Command", Action::ResetFontSize),
+];
+
+/// Ctrl+click is the right button's stand-in on a Mac.
+const OPEN_LINK: &str = if cfg!(target_os = "macos") { "Command" } else { "Control" };
+
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub struct Mods {
     pub ctrl: bool,
@@ -138,6 +151,9 @@ pub struct Config {
     pub bindings: Vec<Binding>,
     /// Held while clicking to open a link; None if switched off.
     pub open_link: Option<Mods>,
+    /// Which Option keys are Alt, rather than for typing characters such as @ or €.
+    #[cfg(target_os = "macos")]
+    pub option_as_alt: winit::platform::macos::OptionAsAlt,
 }
 
 fn color(v: &Value) -> Option<u32> {
@@ -212,13 +228,14 @@ impl Config {
                 _ => eprintln!("rutty: ignoring a key binding it does not support: {b}"),
             }
         }
-        bindings.extend(DEFAULTS.iter().map(|(k, m, a)| Binding::new(k, Mods::parse(m).unwrap_or_default(), a.clone())));
+        let mac = if cfg!(target_os = "macos") { &MAC[..] } else { &[] };
+        bindings.extend(DEFAULTS.iter().chain(mac).map(|(k, m, a)| Binding::new(k, Mods::parse(m).unwrap_or_default(), a.clone())));
         let open_link = match get(t, "mouse.open_link").map(|v| v.as_str().unwrap_or("?")) {
-            None => Mods::parse("Control"),
+            None => Mods::parse(OPEN_LINK),
             Some("None") => None,
             Some(s) => Mods::parse(s).or_else(|| {
                 eprintln!("rutty: mouse.open_link must be modifiers such as \"Control|Shift\", or \"None\"");
-                Mods::parse("Control")
+                Mods::parse(OPEN_LINK)
             }),
         };
         let size = get(t, "font.size");
@@ -244,7 +261,7 @@ impl Config {
             fps: fps.flatten().unwrap_or(Rate::Refresh(1.0)),
             gpu: gpu.flatten().unwrap_or(Choice::Auto),
             family: get(t, "font.normal.family").and_then(Value::as_str).unwrap_or("monospace").into(),
-            size: size.unwrap_or(11.25).clamp(4.0, 100.0) as f32,
+            size: size.unwrap_or(if cfg!(target_os = "macos") { 12.0 } else { 11.25 }).clamp(4.0, 100.0) as f32,
             shell,
             history: int("scrolling.history", 10_000).min(100_000) as usize,
             clipboard_read,
@@ -256,6 +273,20 @@ impl Config {
             palette: pal,
             bindings,
             open_link,
+            #[cfg(target_os = "macos")]
+            option_as_alt: {
+                use winit::platform::macos::OptionAsAlt::*;
+                match get(t, "window.option_as_alt").and_then(Value::as_str).unwrap_or("None").to_lowercase().as_str() {
+                    "both" => Both,
+                    "onlyleft" => OnlyLeft,
+                    "onlyright" => OnlyRight,
+                    "none" => None,
+                    _ => {
+                        eprintln!("rutty: window.option_as_alt must be \"Both\", \"OnlyLeft\", \"OnlyRight\" or \"None\"");
+                        None
+                    }
+                }
+            },
         }
     }
 

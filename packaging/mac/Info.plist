@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>rutty</string>
+	<key>CFBundleIconFile</key>
+	<string>rutty</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.ghostlypi.rutty</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Rutty</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>@OLDEST@</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<!-- Programs in the terminal ask in its name. -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>A program running in Rutty wants to control another app.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>A program running in Rutty wants to use the camera.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>A program running in Rutty wants to reach devices on your network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>A program running in Rutty wants to use the microphone.</string>
+</dict>
+</plist>

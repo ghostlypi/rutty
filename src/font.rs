@@ -13,9 +13,39 @@ use swash::text::Codepoint;
 use swash::zeno::{Angle, Format, Transform};
 use tiny_skia as sk;
 
+/// The bytes of a font file.
+pub enum Data {
+    Owned(Vec<u8>),
+    #[cfg(target_os = "macos")]
+    Mapped(memmap2::Mmap),
+}
+
+impl Data {
+    pub fn open(path: impl AsRef<std::path::Path>) -> std::io::Result<Data> {
+        // The emoji alone are 190 MB there. That part of the disk never changes under us.
+        #[cfg(target_os = "macos")]
+        if path.as_ref().starts_with("/System/Library") {
+            // SAFETY: the system volume is read-only.
+            return Ok(Data::Mapped(unsafe { memmap2::Mmap::map(&std::fs::File::open(path)?)? }));
+        }
+        std::fs::read(path).map(Data::Owned)
+    }
+}
+
+impl std::ops::Deref for Data {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Data::Owned(v) => v,
+            #[cfg(target_os = "macos")]
+            Data::Mapped(m) => m,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Face {
-    data: Arc<Vec<u8>>,
+    data: Arc<Data>,
     path: Arc<str>,
     index: u32,
     /// swash's table offset and cache key; reusing the key keeps its hinting cache warm.
@@ -77,7 +107,7 @@ fn load(fc: &Fontconfig, known: &[&Face], family: &str, bold: bool, italic: bool
     let old = known.iter().find(|f| *f.path == *m.path);
     let data = match old {
         Some(f) => f.data.clone(),
-        None => Arc::new(std::fs::read(&m.path).ok()?),
+        None => Arc::new(Data::open(&m.path).ok()?),
     };
     let font = swash::FontRef::from_index(&data, m.index as usize)?;
     let tag = |t: swash::Tag| String::from_utf8_lossy(&t.to_be_bytes()).into_owned();
@@ -131,7 +161,7 @@ impl Fonts {
     #[cfg(test)]
     pub fn joining(ppem: f32) -> Self {
         let mut s = Self::new("monospace", ppem).unwrap();
-        let data = Arc::new(include_bytes!("../tests/fonts/FiraCode-ASCII.ttf").to_vec());
+        let data = Arc::new(Data::Owned(include_bytes!("../tests/fonts/FiraCode-ASCII.ttf").to_vec()));
         let swash::FontRef { offset, key, .. } = swash::FontRef::from_index(&data, 0).unwrap();
         s.faces.fill(Face { path: "test".into(), index: 0, offset, key, variations: vec![], skew: false, data });
         s.find_joins();

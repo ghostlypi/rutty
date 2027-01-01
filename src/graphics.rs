@@ -264,7 +264,15 @@ impl Graphics {
         let unused = self.placements.iter().filter(|(uid, p)| p.under_text && **uid < newest && !used.contains(uid));
         unused.map(|(_, p)| p.image).collect::<Vec<_>>().into_iter().for_each(|i| self.drop_image(i));
         // SAFETY: always is. Without it the memory stays ours, since large pieces were in use before.
+        #[cfg(target_os = "linux")]
         unsafe { libc::malloc_trim(0) };
+        #[cfg(target_os = "macos")]
+        unsafe {
+            unsafe extern "C" {
+                fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+            }
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
     }
 
     /// Puts a Sixel image at the cursor, which ends up in the same column on its last row.
@@ -459,6 +467,35 @@ fn parse(control: &[u8]) -> Command {
     c
 }
 
+/// Shared memory is not in any directory on a Mac, and can only be mapped.
+#[cfg(target_os = "macos")]
+fn read_shm(name: &str, c: &Command) -> Result<Vec<u8>, &'static str> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let name = std::ffi::CString::new(format!("/{name}")).map_err(|_| "EINVAL:bad shared memory name")?;
+    // SAFETY: the descriptor is ours alone, and the mapping is no longer than the memory.
+    unsafe {
+        let fd = libc::shm_open(name.as_ptr(), libc::O_RDONLY);
+        if fd < 0 {
+            return Err("ENOENT:cannot open shared memory");
+        }
+        let f = File::from_raw_fd(fd);
+        libc::shm_unlink(name.as_ptr());
+        let size = f.metadata().map_err(|_| "EIO:cannot read shared memory")?.len() as usize;
+        let from = usize::try_from(c.file_offset).unwrap_or(usize::MAX).min(size);
+        let limit = if c.file_size > 0 { c.file_size.min(MAX_BYTES) } else { MAX_BYTES };
+        if size == 0 {
+            return Ok(vec![]);
+        }
+        let p = libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0);
+        if p == libc::MAP_FAILED {
+            return Err("EIO:cannot read shared memory");
+        }
+        let data = std::slice::from_raw_parts(p.cast::<u8>().add(from), (size - from).min(limit)).to_vec();
+        libc::munmap(p, size);
+        Ok(data)
+    }
+}
+
 fn read_media(c: &Command, name: &[u8]) -> Result<Vec<u8>, &'static str> {
     use std::io::Seek;
     use std::os::unix::fs::OpenOptionsExt;
@@ -469,6 +506,9 @@ fn read_media(c: &Command, name: &[u8]) -> Result<Vec<u8>, &'static str> {
         if leaf.is_empty() || leaf.contains('/') {
             return Err("EINVAL:bad shared memory name");
         }
+        #[cfg(target_os = "macos")]
+        return read_shm(leaf, c);
+        #[cfg(not(target_os = "macos"))]
         std::path::Path::new("/dev/shm").join(leaf)
     } else {
         std::fs::canonicalize(name).map_err(|_| "ENOENT:cannot open file")?
@@ -491,7 +531,10 @@ fn read_media(c: &Command, name: &[u8]) -> Result<Vec<u8>, &'static str> {
     // The sender hands over temporary files; only delete what is clearly one.
     let temporary = c.medium == b't'
         && path.to_string_lossy().contains("tty-graphics-protocol")
-        && (path.starts_with(std::env::temp_dir()) || path.starts_with("/tmp") || path.starts_with("/dev/shm"));
+        && ["/tmp".into(), "/dev/shm".into(), std::env::temp_dir()].iter().any(|d: &std::path::PathBuf| {
+            // `path` has no links in it, and on a Mac these do.
+            path.starts_with(d) || d.canonicalize().is_ok_and(|d| path.starts_with(d))
+        });
     if shm || temporary {
         let _ = std::fs::remove_file(&path);
     }
@@ -959,7 +1002,9 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(replies[..2], ["\x1b_Gi=31;OK\x1b\\", "\x1b_Gi=32;OK\x1b\\"]);
         assert!(replies[2].contains("ENODATA") && replies[3].contains("ENOENT"));
-        let (_, replies, _) = run(b"\x1b_Ga=q,i=1,t=f,s=1,v=1;L3Byb2Mvc2VsZi9lbnZpcm9u\x1b\\", 4096); // /proc/self/environ
+        // /proc/self/environ, or /dev/null where there is no such thing
+        let secret = if cfg!(target_os = "linux") { "L3Byb2Mvc2VsZi9lbnZpcm9u" } else { "L2Rldi9udWxs" };
+        let (_, replies, _) = run(format!("\x1b_Ga=q,i=1,t=f,s=1,v=1;{secret}\x1b\\").as_bytes(), 4096);
         assert!(replies[0].contains("EPERM"));
     }
 

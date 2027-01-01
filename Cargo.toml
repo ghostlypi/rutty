@@ -18,13 +18,25 @@ polling = "3"
 rutty-term = { path = "term" }
 serde_json = "1"
 skrifa = "0.50"
-smithay-clipboard = "0.7"
 swash = "0.2"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 toml = "0.9"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+smithay-clipboard = "0.7"
+
+# The versions that winit and ash-window use, so that there is one of each.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.9"
+core-text = "20.1"
+memmap2 = "0.9"
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", features = ["NSPasteboard", "NSResponder", "NSView", "objc2-quartz-core"] }
+objc2-foundation = { version = "0.2", features = ["NSDictionary", "NSGeometry", "NSLocale", "NSString", "NSUserDefaults", "NSValue"] }
+objc2-quartz-core = { version = "0.2", features = ["CALayer", "CAMetalLayer", "objc2-metal"] }
 
 [build-dependencies]
 naga = { version = "31", features = ["wgsl-in", "spv-out"] }

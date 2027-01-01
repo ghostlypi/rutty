@@ -12,6 +12,9 @@ pub const LINGER: Duration = Duration::from_millis(1500);
 
 /// Calls `leaving` (then waits `LINGER`) when shutdown starts. Without logind, does nothing.
 pub fn watch(leaving: impl Fn() + Send + 'static) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
     std::thread::spawn(move || {
         if let Err(e) = unsafe { run(Box::new(leaving)) } {
             eprintln!("rutty: no shutdown goodbye: {e}");
@@ -98,10 +101,21 @@ unsafe fn run(leaving: Box<dyn Fn()>) -> Result<(), String> {
     }
 }
 
+/// The program file of a process.
+pub fn exe(pid: i32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    return crate::mac::exe_of(pid);
+    #[cfg(not(target_os = "macos"))]
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
 /// The Zellij in the foreground, if there is one.
 pub fn zellij(pty: &std::fs::File) -> Option<i32> {
     use std::os::fd::AsRawFd;
     let group = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
+    #[cfg(target_os = "macos")]
+    let is = |g: &i32| exe(*g).is_some_and(|e| e.file_name().is_some_and(|n| n == "zellij"));
+    #[cfg(not(target_os = "macos"))]
     let is = |g: &i32| std::fs::read_to_string(format!("/proc/{g}/comm")).is_ok_and(|c| c.trim() == "zellij");
     Some(group).filter(|g| *g > 1).filter(is)
 }

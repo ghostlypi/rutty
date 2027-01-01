@@ -24,6 +24,15 @@ None of rutty's keys clash with Zellij's.
 | Shift+drag | select text, even there | |
 | not bound | go straight to one mode | `OutputLive`, `OutputJump`, `OutputLog` |
 
+On a Mac these work as well:
+
+| Key | Does |
+| --- | --- |
+| Cmd+C, Cmd+V | copy, paste |
+| Cmd+=, Cmd+-, Cmd+0 | larger, smaller, normal text |
+| Cmd+N, Cmd+W, Cmd+Q | new window, close, quit |
+| Cmd+click | open a link, instead of Ctrl+click |
+
 In Zellij, Ctrl+Shift+M changes the mode of the pane in focus. [The manual](manual.md#keys) says how
 to change these keys.
 

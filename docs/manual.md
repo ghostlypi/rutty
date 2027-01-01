@@ -32,6 +32,20 @@ The package has rutty, rutty-view, the bundled Zellij (in `/usr/lib/rutty`, so i
 replace your own), the launcher entry and the icon. Raise `version` in `Cargo.toml` for a new one;
 for the same version again, use `dnf reinstall`.
 
+## On a Mac
+
+[BUILD.md](../BUILD.md) says how to make the app. What is different there:
+
+- Each window is a program of its own. Cmd+N opens another.
+- The shell is started as a login shell, which is what sets `PATH`.
+- Option types characters such as `@` or `€`, as the keyboard has them. To make it Alt, for Zellij's keys
+  for example: `"window": { "option_as_alt": "Both" }`, or `"OnlyLeft"` or `"OnlyRight"`.
+- `zellij` is the one in the app, unless the shell's start-up files put another first in `PATH`, as Homebrew's do.
+- Without a font in the settings it is Menlo.
+- Each frame is drawn whole, since Metal does not keep the last one.
+- Videos have no sound, and the processor decodes them.
+- There is no farewell at shutdown.
+
 ## Configuration
 
 `~/.config/rutty/rutty.json`, with comments and trailing commas allowed. The keys are the same as

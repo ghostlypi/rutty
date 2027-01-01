@@ -3,11 +3,17 @@ mod boxdraw;
 mod config;
 mod flow;
 mod font;
+#[cfg(not(target_os = "macos"))]
+mod fontconfig;
+#[cfg(target_os = "macos")]
+#[path = "coretext.rs"]
 mod fontconfig;
 mod goodbye;
 mod gpu;
 mod graphics;
 mod keys;
+#[cfg(target_os = "macos")]
+mod mac;
 mod screen;
 mod sixel;
 #[path = "../view/src/settings.rs"]
@@ -33,9 +39,17 @@ use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, S
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+#[cfg(not(target_os = "macos"))]
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle};
 use winit::window::{CursorIcon, Theme, Window, WindowId};
+#[cfg(target_os = "macos")]
+use mac::Clipboard;
+#[cfg(not(target_os = "macos"))]
+use smithay_clipboard::Clipboard;
+
+/// Pixels per point at a scale of 1. The Mac counts a point as a pixel.
+const DPP: f32 = if cfg!(target_os = "macos") { 1.0 } else { 96.0 / 72.0 };
 
 const USAGE: &str = "Usage: rutty [options] [-e command [args...]]
 
@@ -144,7 +158,7 @@ struct Stats {
 struct Win {
     gpu: Gpu,
     /// Shared with the thread that answers a program: whoever holds the clipboard may be slow.
-    clipboard: Arc<Mutex<smithay_clipboard::Clipboard>>,
+    clipboard: Arc<Mutex<Clipboard>>,
     /// Such a thread is at work.
     answering: Arc<AtomicBool>,
     window: Arc<Window>,
@@ -161,7 +175,7 @@ struct Win {
 
 impl Win {
     fn store(&self, primary: bool, text: String) {
-        let put = move |c: &smithay_clipboard::Clipboard| if primary { c.store_primary(text) } else { c.store(text) };
+        let put = move |c: &Clipboard| if primary { c.store_primary(text) } else { c.store(text) };
         if let Ok(c) = self.clipboard.try_lock() {
             return put(&c);
         }
@@ -190,6 +204,10 @@ struct App {
     mods: ModifiersState,
     mouse: Mouse,
     focused: bool,
+    /// Entirely behind other windows, which only macOS tells. It would make us wait for a frame.
+    hidden: bool,
+    /// The Option key that is held types characters, so it is no Alt.
+    composes: bool,
     blink_on: bool,
     blink_at: Option<Instant>,
     started: Instant,
@@ -272,15 +290,17 @@ fn main() {
         // SAFETY: still the only thread.
         unsafe { std::env::remove_var(v) };
     }
+    #[cfg(target_os = "macos")]
+    mac::prepare();
     let event_loop = match EventLoop::<Event>::with_user_event().build() {
         Ok(l) => l,
-        Err(e) => fail(&format!("cannot connect to Wayland: {e}")),
+        Err(e) => fail(&format!("cannot connect to the desktop: {e}")),
     };
 
     // Fonts and the Vulkan driver load in parallel with window creation.
     let (family, size, ligatures) = (cfg.family.clone(), cfg.size, cfg.ligatures);
     let fonts = std::thread::spawn(move || {
-        let mut fonts = Fonts::new(&family, size * 96.0 / 72.0)?;
+        let mut fonts = Fonts::new(&family, size * DPP)?;
         if !ligatures {
             fonts.no_ligatures();
         }
@@ -309,6 +329,8 @@ fn main() {
         mods: ModifiersState::empty(),
         mouse: Mouse::default(),
         focused: true,
+        hidden: false,
+        composes: false,
         blink_on: true,
         blink_at: None,
         started,
@@ -352,6 +374,8 @@ fn main() {
     drop(app.win.take());
     if let Some(e) = app.error {
         eprintln!("rutty: {e}");
+        #[cfg(target_os = "macos")]
+        mac::alert(&e);
         std::process::exit(1);
     }
 }
@@ -371,7 +395,7 @@ unsafe impl Send for SendDisplay {}
 
 impl App {
     fn ppem(&self) -> f32 {
-        self.points * 96.0 / 72.0 * self.scale as f32
+        self.points * DPP * self.scale as f32
     }
 
     fn create(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
@@ -380,14 +404,24 @@ impl App {
         let pad = 2 * self.cfg.padding as usize;
         let attrs = Window::default_attributes()
             .with_title(&self.opts.title)
-            .with_name("rutty", "rutty")
             .with_theme(Some(Theme::Dark))
             .with_inner_size(LogicalSize::new((grid.0 * fonts.m.w + pad) as f64, (grid.1 * fonts.m.h + pad) as f64));
+        #[cfg(not(target_os = "macos"))]
+        let attrs = attrs.with_name("rutty", "rutty");
+        #[cfg(target_os = "macos")]
+        let attrs = winit::platform::macos::WindowAttributesExtMacOS::with_option_as_alt(attrs, self.cfg.option_as_alt);
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         window.set_ime_allowed(true);
         window.set_cursor(CursorIcon::Text);
         self.scale = window.scale_factor();
         fonts.set_size(self.ppem());
+        #[cfg(target_os = "macos")]
+        {
+            // Here the scale is known only now, and cells are whole pixels.
+            let px = |n: usize, cell: usize| (n * cell + pad) as u32;
+            let _ = window.request_inner_size(PhysicalSize::new(px(grid.0, fonts.m.w), px(grid.1, fonts.m.h)));
+            mac::fit_layer(&window);
+        }
 
         let mut boot = self.boot.take().unwrap().join().map_err(|_| "Vulkan start-up crashed")?;
         let display = window.display_handle().map_err(|e| e.to_string())?.as_raw();
@@ -406,12 +440,17 @@ impl App {
         self.shell_started = self.opts.command.is_none().then(Instant::now);
         let (prog, args) = match self.opts.command.take().or(self.cfg.shell.take()) {
             Some(s) => s,
+            #[cfg(target_os = "macos")]
+            None => mac::shell(),
+            #[cfg(not(target_os = "macos"))]
             None => (std::env::var("SHELL").unwrap_or("/bin/sh".into()), vec![]),
         };
         let mut env = std::collections::HashMap::new();
         for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "rutty")] {
             env.insert(k.to_owned(), v.to_owned());
         }
+        #[cfg(target_os = "macos")]
+        env.extend(mac::lang().map(|l| ("LANG".to_owned(), l)));
         if let Some(f) = self.cfg.file.take() {
             env.insert("RUTTY_CONFIG".into(), f); // for rutty-view
         }
@@ -446,9 +485,13 @@ impl App {
         let handle = window.window_handle().map_err(|e| e.to_string())?.as_raw();
         let mut gpu = Gpu::new(boot?, display, handle, (px.width, px.height))?;
         gpu.gpu_ms = self.opts.stats.then(Vec::new);
+        #[cfg(target_os = "macos")]
+        let clipboard = Arc::new(Mutex::new(Clipboard::default()));
+        #[cfg(not(target_os = "macos"))]
         let RawDisplayHandle::Wayland(d) = display else { return Err("rutty needs Wayland".into()) };
         // SAFETY: the display lives until the event loop is dropped, after `Win`.
-        let clipboard = Arc::new(Mutex::new(unsafe { smithay_clipboard::Clipboard::new(d.display.as_ptr()) }));
+        #[cfg(not(target_os = "macos"))]
+        let clipboard = Arc::new(Mutex::new(unsafe { Clipboard::new(d.display.as_ptr()) }));
         if self.opts.stats {
             eprintln!("rutty: {} on {}, cell {}x{}", px_str(px), gpu.name, fonts.m.w, fonts.m.h);
         }
@@ -468,10 +511,12 @@ impl App {
         let Some(w) = &mut self.win else { return };
         let t0 = Instant::now();
         let px = w.window.inner_size();
-        if px.width == 0 || px.height == 0 {
+        if px.width == 0 || px.height == 0 || self.hidden && shot.is_none() {
             return;
         }
         if std::mem::take(&mut w.resized) || (w.gpu.extent.width, w.gpu.extent.height) != (px.width, px.height) {
+            #[cfg(target_os = "macos")]
+            mac::fit_layer(&w.window);
             if let Err(e) = w.gpu.resize((px.width, px.height)) {
                 self.error = Some(format!("resize failed: {e}"));
                 return;
@@ -675,7 +720,7 @@ impl App {
         let ours = bundled_zellij().and_then(|d| std::fs::canonicalize(d + "/zellij").ok());
         let front = self.win.as_ref().and_then(|w| goodbye::zellij(&w.pty_file));
         if let (Some(ours), Some(pid)) = (ours, front)
-            && std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == ours)
+            && goodbye::exe(pid).is_some_and(|exe| exe == ours)
         {
             let key = match mode {
                 None => 'm',
@@ -832,7 +877,19 @@ impl App {
             let mods = Mods { ctrl, shift, alt, sup: self.mods.super_key() };
             // An application on the alternate screen does its own scrolling.
             let history = !mode.contains(TermMode::ALT_SCREEN);
-            match self.cfg.action(&name, typed, mods) {
+            let action = self.cfg.action(&name, typed, mods);
+            #[cfg(target_os = "macos")]
+            if action.is_none() && mods == (Mods { sup: true, ..Mods::default() }) {
+                match name.as_str() {
+                    "n" => return mac::new_window(),
+                    "w" => {
+                        self.error.get_or_insert_default(); // empty: exit cleanly
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            match action {
                 Some(Action::Chars(c)) => return self.input(c.into_bytes()),
                 Some(Action::None) => return,
                 Some(Action::Copy) => return self.copy(false),
@@ -852,6 +909,14 @@ impl App {
                 _ => {}
             }
         }
+        // Cmd is for the Mac, unless a program asked for every key.
+        if cfg!(target_os = "macos") && self.mods.super_key() && !mode.intersects(TermMode::KITTY_KEYBOARD) {
+            return;
+        }
+        let mut mods = self.mods;
+        if self.composes && matches!(ev.logical_key, Key::Character(_)) {
+            mods.remove(ModifiersState::ALT);
+        }
         let input = keys::KeyInput {
             key: &ev.logical_key,
             base: &base,
@@ -859,7 +924,7 @@ impl App {
             location: ev.location,
             pressed,
             repeat: ev.repeat,
-            mods: self.mods,
+            mods,
         };
         if let Some(bytes) = keys::encode(&input, mode) {
             if pressed { self.input(bytes) } else { self.write(bytes) }
@@ -1049,17 +1114,18 @@ fn open_url(url: &str) {
         return;
     }
     let null = std::process::Stdio::null;
-    match std::process::Command::new("xdg-open").arg(url).stdin(null()).stdout(null()).stderr(null()).spawn() {
+    let open = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
+    match std::process::Command::new(open).arg(url).stdin(null()).stdout(null()).stderr(null()).spawn() {
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(e) => eprintln!("rutty: cannot run xdg-open: {e}"),
+        Err(e) => eprintln!("rutty: cannot run {open}: {e}"),
     }
 }
 
-/// Directory of the Zellij that ships with rutty: `lib/rutty` when installed, else the
+/// Directory of the Zellij that ships with rutty: `lib/rutty` when installed (`Helpers` in the Mac app), else the
 /// source tree's `bundle`, filled by bundle-zellij.sh.
 fn bundled_zellij() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let installed = exe.parent()?.parent()?.join("lib/rutty");
+    let installed = exe.parent()?.parent()?.join(if cfg!(target_os = "macos") { "Helpers" } else { "lib/rutty" });
     let dirs = [installed, concat!(env!("CARGO_MANIFEST_DIR"), "/bundle").into()];
     dirs.into_iter().find(|d| d.join("zellij").is_file())?.into_os_string().into_string().ok()
 }
@@ -1234,7 +1300,26 @@ impl ApplicationHandler<Event> for App {
                     w.window.request_redraw();
                 }
             }
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::Occluded(hidden) => {
+                self.hidden = hidden;
+                if let (false, Some(w)) = (hidden, &self.win) {
+                    w.window.request_redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                #[cfg(target_os = "macos")]
+                {
+                    use winit::{keyboard::ModifiersKeyState::Pressed, platform::macos::OptionAsAlt::*};
+                    let (left, right) = (m.lalt_state() == Pressed, m.ralt_state() == Pressed);
+                    self.composes = match self.cfg.option_as_alt {
+                        OnlyLeft => !left,
+                        OnlyRight => !right,
+                        Both => false,
+                        None => true,
+                    };
+                }
+            }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 if self.ended && event.state == ElementState::Pressed && event.text.is_some() {
                     return el.exit();

@@ -1,7 +1,7 @@
 # rutty -- In Speed we Trust
 ## वेगेन वयं विश्वसामः
 
-rutty is a GPU-drawn terminal for Linux on Wayland, built with Rust and Vulkan. See the [manual](docs/manual.md) for settings and the [default keybinds](docs/default-keybinds.md) for keys.
+rutty is a GPU-drawn terminal for Linux on Wayland and for macOS, built with Rust and Vulkan. See the [manual](docs/manual.md) for settings and the [default keybinds](docs/default-keybinds.md) for keys.
 
 ### How fast is fast?
 
@@ -67,6 +67,11 @@ git submodule update --init term view
 cargo build --release
 ./target/release/rutty
 ```
+
+### macOS
+
+`./package-mac.sh` makes an app for Apple silicon with macOS 26 or later, and one for older Macs; see
+[BUILD.md](BUILD.md).
 
 Not supported: X11.
 
