@@ -98,6 +98,9 @@ pub struct Fonts {
     pub m: Metrics,
 }
 
+/// Degrees.
+const LEAN: f32 = 14.0;
+
 /// One glyph of a ligature: which, how many cells to the right it starts, and by how many
 /// pixels it is moved from there.
 pub type Piece = (u16, i16, [i16; 2]);
@@ -239,10 +242,58 @@ impl Fonts {
     /// Stretched to the width of a cell, which is rounded, or the parts of a long arrow would not meet.
     fn piece(&mut self, face: &Face, gid: u16) -> Option<swash::scale::image::Image> {
         let stretch = self.m.w as f32 / self.advance(face, face.gid('=')).max(1.0);
+        let lean = self.lean(face).unwrap_or(Transform::IDENTITY);
         let vars = face.variations.iter().map(|(k, v)| (k.as_str(), *v));
         let mut scaler = self.ctx.builder(face.swash()).size(self.ppem).hint(true).variations(vars).build();
-        let lean = if face.skew { Transform::skew(Angle::from_degrees(14.0), Angle::ZERO) } else { Transform::IDENTITY };
         Render::new(&[Source::Outline]).format(Format::Alpha).transform(Some(lean.then(&Transform::scale(stretch, 1.0)))).render(&mut scaler, gid)
+    }
+
+    /// For a font without italics. Around the middle of the small letters, so that they stay in the middle of their cells.
+    fn lean(&self, face: &Face) -> Option<Transform> {
+        let middle = face.swash().metrics(&[]).scale(self.ppem).x_height / 2.0;
+        face.skew.then(|| Transform::skew(Angle::from_degrees(LEAN), Angle::ZERO).then_translate(-(middle * LEAN.to_radians().tan()).round(), 0.0))
+    }
+
+    /// A letter with room for one cell on either side of its own. None for pictures and lines, which end at their cell.
+    fn spread(&mut self, c: char, style: usize) -> Option<Vec<u8>> {
+        let (w, h) = (self.m.w, self.m.h);
+        if c == ' ' || boxdraw::draw(c, w, h, self.m.line_h as usize).is_some() {
+            return None;
+        }
+        let face = self.face_for(c, style, None)?;
+        let gid = face.gid(c);
+        if colr(&face, gid, w, h).is_some() {
+            return None;
+        }
+        let advance = self.advance(&face, gid);
+        let mut buf = vec![0; 3 * w * h];
+        self.blit_in(&face, gid, (0.0, 0.0, advance), (w, 3 * w, w as i32), h, &mut buf).is_none().then_some(buf)
+    }
+
+    /// Whether a letter reaches into the cell on its left, and on its right.
+    pub fn overhang(&mut self, c: char, style: usize) -> (bool, bool) {
+        let w = self.m.w;
+        let Some(px) = self.spread(c, style) else { return (false, false) };
+        // Less than that is not seen.
+        let ink = |from: usize| px.chunks_exact(3 * w).any(|row| row[from..from + w].iter().any(|v| *v > 24));
+        (ink(0), ink(2 * w))
+    }
+
+    /// A cell with its own letter, if any, and what reaches into it from the left and the right one.
+    pub fn render_between(&mut self, own: Option<(char, usize)>, left: Option<(char, usize)>, right: Option<(char, usize)>) -> Tile {
+        let (w, h) = (self.m.w, self.m.h);
+        let mut buf = match own.map(|(c, style)| self.render(c, &[], style, 1)) {
+            Some(Tile::Mask(px)) => px,
+            Some(color @ Tile::Color(_)) => return color,
+            _ => vec![0; w * h],
+        };
+        for (of, from) in [(left, 2 * w), (right, 0)] {
+            let Some(px) = of.and_then(|(c, style)| self.spread(c, style)) else { continue };
+            for (to, row) in buf.chunks_exact_mut(w).zip(px.chunks_exact(3 * w)) {
+                to.iter_mut().zip(&row[from..from + w]).for_each(|(d, s)| *d = (*d).max(*s));
+            }
+        }
+        if buf.iter().all(|&v| v == 0) { Tile::Blank } else { Tile::Mask(buf) }
     }
 
     /// One cell of a ligature.
@@ -365,16 +416,22 @@ impl Fonts {
 
     /// Draw an outline into `buf`, or return pixels if the glyph is a colour bitmap. `x` and `y` are
     /// its place in a text of width `adv`.
-    fn blit(&mut self, face: &Face, gid: u16, (x, y, adv): (f32, f32, f32), w: usize, h: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
+    fn blit(&mut self, face: &Face, gid: u16, at: (f32, f32, f32), w: usize, h: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
+        self.blit_in(face, gid, at, (w, w, 0), h, buf)
+    }
+
+    /// `w` is for the glyph, `all` how wide `buf` is, and `start` where in it the glyph's place begins.
+    fn blit_in(&mut self, face: &Face, gid: u16, (x, y, adv): (f32, f32, f32), (w, all, start): (usize, usize, i32), h: usize, buf: &mut [u8]) -> Option<Vec<u8>> {
         let font = face.swash();
         let own = self.faces.iter().any(|f| f.path == face.path);
         // Fallback glyphs come from fonts with other proportions: shrink them to fit.
         let fit = if own || adv <= w as f32 * 1.05 { 1.0 } else { w as f32 / adv };
         let vars = face.variations.iter().map(|(k, v)| (k.as_str(), *v));
+        let lean = self.lean(face);
         let mut scaler = self.ctx.builder(font).size(self.ppem * fit).hint(true).variations(vars).build();
         let img = Render::new(&[Source::ColorBitmap(StrikeWith::BestFit), Source::Outline])
             .format(Format::Alpha)
-            .transform(face.skew.then(|| Transform::skew(Angle::from_degrees(14.0), Angle::ZERO)))
+            .transform(lean)
             .render(&mut scaler, gid)?;
         let (iw, ih) = (img.placement.width as usize, img.placement.height as usize);
         if iw == 0 || ih == 0 {
@@ -398,7 +455,7 @@ impl Fonts {
         }
         let center = if own { 0 } else { ((w as f32 - adv * fit) / 2.0).max(0.0) as i32 };
         let (dx, dy) = ((x * fit).round() as i32, (y * fit).round() as i32);
-        self.stamp(&img, center + dx, dy, w, h, buf);
+        self.stamp(&img, start + center + dx, dy, all, h, buf);
         None
     }
 
@@ -621,6 +678,30 @@ mod tests {
         assert!(sum(&b) > sum(&r) * 11 / 10, "bold should be heavier");
         assert!(r != i && b != bi && i != bi);
         assert!(ink(0) == r, "bold must not leak into later regular glyphs");
+    }
+
+    #[test]
+    fn slanted_letters_are_whole() {
+        for ppem in [13.0, 16.0, 20.0, 33.0] {
+            let mut f = Fonts::new("monospace", ppem).unwrap();
+            let (w, mut over) = (f.m.w, 0);
+            for c in ('!'..='~').chain('À'..='ÿ') {
+                let Some(whole) = f.spread(c, 2) else { continue };
+                let (left, right) = f.overhang(c, 2);
+                over += (left || right) as usize;
+                let mut tile = |own, l, r| match f.render_between(own, l, r) { Tile::Mask(p) => p, _ => vec![0; w * whole.len() / w / 3] };
+                let me = Some((c, 2));
+                // The three cells next to each other are the letter.
+                let parts = [tile(None, None, me), tile(me, None, None), tile(None, me, None)];
+                for (y, row) in whole.chunks_exact(3 * w).enumerate() {
+                    for (i, p) in parts.iter().enumerate() {
+                        assert_eq!(row[i * w..][..w], p[y * w..][..w], "{c} at {ppem}, part {i}");
+                    }
+                }
+                assert!(whole.chunks_exact(3 * w).all(|r| r[0] == 0 && r[3 * w - 1] == 0), "{c} at {ppem} is wider than that");
+            }
+            assert!(over > 0, "none of them reaches over at {ppem}: then this tests nothing");
+        }
     }
 
     #[test]

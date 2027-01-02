@@ -63,6 +63,9 @@ pub struct Upload {
     pub offset: usize,
 }
 
+/// A character and its style.
+type Letter = (char, usize);
+
 /// Changed columns of a row, `start..end`; empty when `start >= end`.
 pub type Span = (u16, u16);
 pub const CLEAN: Span = (u16::MAX, 0);
@@ -77,6 +80,9 @@ pub struct Atlas {
     map: HashMap<(char, u32), u32, BuildHasherDefault<Mul>>,
     marked: HashMap<(char, u32, Vec<char>), u32>,
     pieces: HashMap<(usize, Vec<Piece>), u32>,
+    /// Cells into which slanted letters next to them reach: their own, the left and the right one.
+    between: HashMap<[Option<Letter>; 3], u32>,
+    over: HashMap<Letter, (bool, bool)>,
     /// For symbols in a row, the glyph of each: `ALONE` if it is as usual.
     joined: HashMap<(usize, Vec<u8>), Box<[u32]>>,
     /// Characters in `joined`.
@@ -104,6 +110,8 @@ impl Atlas {
             map: HashMap::default(),
             marked: HashMap::new(),
             pieces: HashMap::new(),
+            between: HashMap::new(),
+            over: HashMap::new(),
             joined: HashMap::new(),
             kept: 0,
             next: [1; 2], // slot 0 means "no glyph"
@@ -161,6 +169,19 @@ impl Atlas {
         if (c as usize) < 128 {
             self.ascii[style][c as usize] = g;
         }
+        g
+    }
+
+    fn overhang(&mut self, fonts: &mut Fonts, of: Letter) -> (bool, bool) {
+        *self.over.entry(of).or_insert_with(|| fonts.overhang(of.0, of.1))
+    }
+
+    fn between(&mut self, fonts: &mut Fonts, key: [Option<Letter>; 3]) -> u32 {
+        if let Some(g) = self.between.get(&key) {
+            return *g;
+        }
+        let g = self.add(fonts.render_between(key[0], key[1], key[2]), 1);
+        self.between.insert(key, g);
         g
     }
 
@@ -268,6 +289,8 @@ pub struct Screen {
     /// Rows with ligatures.
     joins: Vec<bool>,
     runs: Vec<Run>,
+    /// See `lean`.
+    letters: Vec<Option<Option<Letter>>>,
     key: (usize, Vec<u8>),
     /// The composing cursor's column.
     pub compose_col: Option<usize>,
@@ -332,6 +355,7 @@ impl Screen {
             split: None,
             joins: vec![],
             runs: vec![],
+            letters: vec![],
             key: Default::default(),
             all: true,
             age: 0,
@@ -455,6 +479,7 @@ impl Screen {
             self.runs.clear();
             let mut run = NO_RUN;
             let mut prev = 0;
+            let mut slanted = false;
             let error = self.errors.filter(|_| term.is_error(line, &mut self.bytes)).map(|[fg, bg, here]| {
                 let first = self.error.map_or(i64::MAX, |n| n as i64 - term.top() as i64);
                 let ours = (first..=line as i64).contains(&(line as i64)) && line as i64 - first < 16 && (first as i32..line).all(|l| term.wrapped(l));
@@ -490,6 +515,7 @@ impl Screen {
                         text => {
                             let style = (f & attr::BOLD != 0) as usize | ((f & attr::ITALIC != 0) as usize) << 1;
                             let marks = term.cluster(cell).get(1..);
+                            slanted |= f & attr::ITALIC != 0;
                             if (text as usize) < 128 && SYMBOLS[text as usize] && marks.is_none() && fonts.joins(style) {
                                 let look = cell.style_bits();
                                 if run.to == c && run.look == look {
@@ -527,6 +553,9 @@ impl Screen {
             self.joins[r] = false;
             if !self.runs.is_empty() && !composing {
                 self.join(r, term, &row, fonts);
+            }
+            if slanted {
+                self.lean(term, &row, fonts);
             }
             if composing {
                 self.overlay(&row, ctx.color(Color::Default, false, 256), ctx.color(Color::Default, false, 257), fonts);
@@ -587,6 +616,45 @@ impl Screen {
                 self.joins[r] = true;
             }
         }
+    }
+
+    /// Slanted letters reach into the cells next to them. Those show that part too, in their own color, or that of
+    /// the letter where they are empty.
+    fn lean<L: Listener>(&mut self, term: &Term<L>, row: &[rutty_term::Cell], fonts: &mut Fonts) {
+        // What is in a cell, if it is a letter as usual: no picture, no part of a ligature or of something wide.
+        let mut letters = std::mem::take(&mut self.letters);
+        letters.clear();
+        for (c, cell) in row.iter().enumerate().take(self.line.len()) {
+            let shown = self.line[c].0[0] & 0x1ffff;
+            letters.push(if shown == 0 {
+                Some(None)
+            } else if cell.is_spacer() || cell.is_wide() || shown & COLOR != 0 || term.cluster(*cell).len() > 1 {
+                None
+            } else {
+                let f = term.look(*cell).2;
+                let style = (f & attr::BOLD != 0) as usize | ((f & attr::ITALIC != 0) as usize) << 1;
+                let text = term.char(*cell);
+                (self.atlas.get(fonts, text, style, 1, None) == shown).then_some(Some((text, style)))
+            });
+        }
+        for c in 0..letters.len() {
+            let Some(own) = letters[c] else { continue };
+            let [_, fg, bg, _] = self.line[c].0;
+            let mut reach = |at: Option<usize>, right: bool| {
+                let at = at?;
+                let of = (*letters.get(at)?)?.filter(|l| l.1 & 2 != 0)?;
+                let [_, its, behind, _] = self.line[at].0;
+                let over = self.atlas.overhang(fonts, of);
+                (behind == bg && (own.is_none() || its == fg) && if right { over.1 } else { over.0 }).then_some((of, its))
+            };
+            let (left, mut right) = (reach(c.checked_sub(1), true), reach(Some(c + 1), false));
+            let Some(color) = left.or(right).map(|l| l.1) else { continue };
+            right = right.filter(|r| r.1 == color);
+            let g = self.atlas.between(fonts, [own, left.map(|l| l.0), right.map(|r| r.0)]);
+            let cell = &mut self.line[c].0;
+            (cell[0], cell[1]) = (cell[0] & !0x1ffff | g, color);
+        }
+        self.letters = letters;
     }
 
     /// Puts what is being composed into `line`.
@@ -698,6 +766,27 @@ mod tests {
         s.reset_glyphs((fonts.m.w, fonts.m.h));
         s.update(&mut term, &palette, &mut fonts);
         assert!(joined(&s, "=>=>").is_empty());
+    }
+
+    #[test]
+    fn slanted_letters_reach_over() {
+        let mut fonts = Fonts::new("monospace", 16.0).unwrap();
+        let mut term = Term::new(Default::default(), Size { cols: 12, lines: 2 }, ());
+        let palette = std::array::from_fn(|i| i as u32);
+        let mut s = Screen::new((fonts.m.w, fonts.m.h));
+        let mut parser = Parser::new();
+        // One that reaches to the right, in whatever font this is.
+        let c = ('!'..='~').find(|c| fonts.overhang(*c, 2).1).unwrap();
+        parser.advance(&mut term, format!("\x1b[3;31m{c}\x1b[0m  \x1b[3m{c}\x1b[41m \x1b[0m {c} {c}").as_bytes());
+        s.update(&mut term, &palette, &mut fonts);
+        let cell = |s: &Screen, i: usize| (s.cells[i].0[0] & 0x1ffff != 0, s.cells[i].0[1]);
+        assert_eq!(cell(&s, 1), (true, 1), "the space after it, in its color");
+        assert!(!cell(&s, 4).0, "not over another background");
+        assert_eq!([6, 7, 8, 9].map(|i| cell(&s, i).0), [true, false, true, false], "upright ones stay in their cells");
+        // It goes away with the letter.
+        parser.advance(&mut term, b"\x1b[H ");
+        s.update(&mut term, &palette, &mut fonts);
+        assert!(!cell(&s, 0).0 && !cell(&s, 1).0);
     }
 
     #[test]
