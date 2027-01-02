@@ -5,23 +5,72 @@ rutty is a GPU-drawn terminal for Linux on Wayland and for macOS, built with Rus
 
 ### How fast is fast?
 
-| | rutty | Alacritty | Ghostty |
+rutty keeps all output of your last 5 commands, compressed, up to 256 MB per window. That is the first column. The second is rutty
+with a [fixed history](docs/manual.md#memory) of 10,000 lines, `"commands": 0`, which is also what Alacritty keeps.
+
+**One pane**
+
+| | rutty | rutty, fixed history | Alacritty | Ghostty |
+| --- | --- | --- | --- | --- |
+| Coloured text, same two fast cores | 220 MB/s | **273 MB/s** | 170 MB/s | 105 MB/s |
+| Plain text, same two fast cores | 159 MB/s | **188 MB/s** | 119 MB/s | 142 MB/s |
+| Coloured text, all cores free | 229 MB/s | **265 MB/s** | 160 MB/s | 122 MB/s |
+| Plain text, all cores free | 180 MB/s | **192 MB/s** | 122 MB/s | 165 MB/s |
+| Window appears | 37 ms | **36 ms** | 71 ms | 174 ms |
+| Memory, idle | **18 MB** | **18 MB** | 48 MB | 93 MB |
+| Memory, at most during 400 MB of text | 219 MB | **27 MB** | 72 MB | 165 MB |
+
+**Two panes**, all printing at once
+
+| | rutty | rutty, fixed history | Alacritty + Zellij | Ghostty |
+| --- | --- | --- | --- | --- |
+| Coloured text, same two fast cores | 226 MB/s | **285 MB/s** | 121 MB/s | 138 MB/s |
+| Plain text, same two fast cores | 161 MB/s | **199 MB/s** | 123 MB/s | 152 MB/s |
+| Coloured text, all cores free | 344 MB/s | **389 MB/s** | 118 MB/s | 187 MB/s |
+| Plain text, all cores free | 306 MB/s | **319 MB/s** | 144 MB/s | 281 MB/s |
+| Memory, idle | **20 MB** | **20 MB** | 101 MB | 100 MB |
+| Memory, at most during 400 MB of text | 214 MB | **39 MB** | 127 MB | 243 MB |
+
+**Four panes**, all printing at once
+
+| | rutty | rutty, fixed history | Alacritty + Zellij | Ghostty |
+| --- | --- | --- | --- | --- |
+| Coloured text, same two fast cores | 227 MB/s | **292 MB/s** | 111 MB/s | 142 MB/s |
+| Plain text, same two fast cores | 164 MB/s | **212 MB/s** | 111 MB/s | 157 MB/s |
+| Coloured text, all cores free | 600 MB/s | **646 MB/s** | 107 MB/s | 275 MB/s |
+| Plain text, all cores free | 360 MB/s | **468 MB/s** | 120 MB/s | 362 MB/s |
+| Memory, idle | **22 MB** | **22 MB** | 102 MB | 118 MB |
+| Memory, at most during 400 MB of text | 236 MB | **38 MB** | 153 MB | 403 MB |
+
+With several panes, the speed is what all of them take in together.
+
+The default takes more memory in a flood because it keeps the output and not just its last 10,000 lines. Part of that is text that waits
+to be compressed, which is done about a second after the flood.
+
+Plain text in four panes with all cores free is a tie between rutty's default and Ghostty. Where others are close, single runs overlap.
+
+**Against rutty 0.1.7**, one pane
+
+| | rutty | rutty, fixed history | rutty 0.1.7 |
 | --- | --- | --- | --- |
-| **Coloured text**, same two fast cores each | **256 MB/s** | 169 MB/s | 99 MB/s |
-| **Plain text**, same two fast cores each | **180 MB/s** | 119 MB/s | 137 MB/s |
-| Coloured text, all cores free | **241 MB/s** | 160 MB/s | 114 MB/s |
-| Plain text, all cores free | **194 MB/s** | 120 MB/s | 188 MB/s |
-| Window appears | **34 ms** | 65 ms | 233 ms |
-| Memory, idle | **28 MB** | 76 MB | 135 MB |
-| Memory, at most during 400 MB of text | **35 MB** | 100 MB | 207 MB |
+| Coloured text, same two fast cores | 220 MB/s | **273 MB/s** | 257 MB/s |
+| Plain text, same two fast cores | 159 MB/s | **188 MB/s** | **188 MB/s** |
+| Coloured text, all cores free | 229 MB/s | **265 MB/s** | 239 MB/s |
+| Plain text, all cores free | 180 MB/s | **192 MB/s** | 187 MB/s |
+| Window appears | 37 ms | **36 ms** | **36 ms** |
+| Memory, idle | 18 MB | 18 MB | **17 MB** |
+| Memory, at most during 400 MB of text | 219 MB | 27 MB | **24 MB** |
 
-With every core free, plain text is close: single runs of rutty and Ghostty overlap.
+0.1.7 only had a fixed history. Keeping more costs about 15 % of the speed when the terminal and its program have just two cores,
+and little otherwise.
 
-Memory counts each terminal's share of the graphics libraries, which all programs using them split. The fewer of those are running, the larger the share: all three measured 6 to 12 MB lower earlier the same day. About 12 MB of rutty's 28 is its own.
+Memory counts each terminal's share of the graphics libraries, which all programs using them split. The fewer of those are running,
+the larger the share, so only compare numbers within a table.
 
-Why can two cores beat all of them on coloured text? This processor has 4 fast cores and 8 slower ones, and the two are fast ones. With all cores free, Linux also puts some of the work on slow cores.
-
-> **How we measured:** medians of 3 to 10 runs, one terminal at a time, 31 December 2026. rutty 0.1.5, Alacritty 0.17.0 and Ghostty 1.4.0 with default settings, so each keeps its own default amount of history. Window of about 100×30 on a simulated 165 Hz display; Ryzen AI 9 HX 370, Fedora 45, GNOME on Wayland. "Same two fast cores" also caps each at 1 GB of memory. The [scripts](bench/README.md) are in `bench/readme/`.
+> **How we measured:** medians of 8 rounds with one pane and 5 with more, 3 for memory; one terminal at a time, 1 January 2027. rutty
+> 0.1.8 (as of `5693cae`), Alacritty 0.17.0, Ghostty 1.4.0 and Zellij 0.46.2 with default settings, except that Zellij shows no tips
+> and no setup screen. Window of about 100×30 on a simulated 165 Hz display; Ryzen AI 9 HX 370, Fedora 45, GNOME on Wayland. "Same two
+> fast cores" is the terminal together with its programs, with at most 1 GB of memory. To repeat it: [`bench/suite.py --fixed`](bench/README.md).
 
 ## How we break the speed limit
 
