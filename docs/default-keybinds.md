@@ -30,7 +30,8 @@ The keys for panes and tabs are Zellij's. When Zellij runs in rutty, they are fo
 ### Panes and tabs
 
 The first key starts a group, and then each key does something until Esc, Enter or the first key again. The last row
-shows what there is.
+shows what there is. A key that means nothing there ends it too and goes to the program, as do a click and five seconds
+without a key.
 
 **At any time**
 

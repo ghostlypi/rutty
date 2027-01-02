@@ -21,6 +21,8 @@ use winit::window::CursorIcon;
 
 /// How much one key press moves or resizes, in columns and in rows.
 const STEP: (isize, isize) = (5, 2);
+/// How long a group of keys, as after Ctrl+T, waits for the next one.
+const GROUP: Duration = Duration::from_secs(5);
 const DOUBLE: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
@@ -143,14 +145,24 @@ impl App {
             }
             // A Zellij in here has the same keys, and is what somebody means who started it.
             let theirs = |a: &(Action, bool)| a.1 && !grouped && self.panes.get(&self.layout.tab().active).is_some_and(|p| front(&p.session.file).0.as_deref() == Some("zellij"));
-            if let Some((a, _)) = action.filter(|a| !theirs(a)) && self.act(a) {
+            let known = action.is_some();
+            let single = self.single();
+            if let Some((a, _)) = action.filter(|a| !theirs(a) && !(a.1 && single)) && self.act(a) {
+                self.stay();
                 return;
             }
-        }
-        if grouped {
-            if pressed && matches!(base, Key::Named(NamedKey::Escape | NamedKey::Enter)) {
-                self.switch_keys(Keys::Normal);
+            if grouped {
+                use NamedKey::*;
+                match base {
+                    Key::Named(Escape | Enter) => return self.leave_keys(),
+                    // On the way to another key.
+                    Key::Named(Shift | Control | Alt | AltGraph | Super | Meta | Hyper | CapsLock | NumLock | ScrollLock | Fn) | Key::Dead(_) | Key::Unidentified(_) => return,
+                    _ if known => return self.stay(),
+                    // Somebody just types, and must never do that into nothing.
+                    _ => self.leave_keys(),
+                }
             }
+        } else if grouped {
             return;
         }
         // Cmd is for the Mac, unless a program asked for every key.
@@ -181,12 +193,24 @@ impl App {
     fn switch_keys(&mut self, to: Keys) {
         // The same key again ends it.
         let to = if to == self.keys { Keys::Normal } else { to };
-        if to == Keys::Locked {
+        if to == Keys::Locked && !self.has_foot() {
             let key = self.cfg.hints(Keys::Locked).first().map_or(String::new(), |h| format!(", {} unlocks them", h.0));
             self.notify(format!("All keys go to the program{key}"));
         }
         self.keys = to;
+        self.stay();
         self.redraw();
+    }
+
+    /// A group of keys ends by itself a while after the last one.
+    fn stay(&mut self) {
+        self.keys_at = (!matches!(self.keys, Keys::Normal | Keys::Locked)).then(|| Instant::now() + GROUP);
+    }
+
+    pub fn leave_keys(&mut self) {
+        if !matches!(self.keys, Keys::Normal | Keys::Locked) {
+            self.switch_keys(Keys::Normal);
+        }
     }
 
     fn rename_key(&mut self, ev: &KeyEvent, base: &Key) {
@@ -247,6 +271,9 @@ impl App {
             }
             self.refresh(id);
             return true;
+        }
+        if self.single() && matches!(a, Action::NewPane(_) | Action::NewFloatingPane | Action::ShowFloating | Action::NewTab | Action::RenameTab | Action::Float | Action::Group(_)) {
+            return false;
         }
         // After these a group of keys has done its job.
         let last = matches!(
@@ -352,8 +379,8 @@ impl App {
             // All others are above.
             _ => return false,
         }
-        if last && !matches!(self.keys, Keys::Normal | Keys::Locked) {
-            self.switch_keys(Keys::Normal);
+        if last {
+            self.leave_keys();
         }
         true
     }
@@ -428,9 +455,7 @@ impl App {
             return;
         }
         self.end(ids);
-        if !matches!(self.keys, Keys::Normal | Keys::Locked) {
-            self.switch_keys(Keys::Normal);
-        }
+        self.leave_keys();
     }
 
     fn end(&mut self, ids: Vec<Id>) {
@@ -462,13 +487,18 @@ impl App {
             if selected {
                 items.push(does("Copy", Copy));
             }
-            items.extend([does("Paste", Paste), line(), does("Split right", NewPane(Some(Side::Right))), does("Split down", NewPane(Some(Side::Down))), does("New floating pane", NewFloatingPane), does("New tab", NewTab), line()]);
+            items.extend([does("Paste", Paste), line()]);
+            if self.single() {
+                items.push(does("New window", NewWindow));
+            } else {
+                items.extend([does("Split right", NewPane(Some(Side::Right))), does("Split down", NewPane(Some(Side::Down))), does("New floating pane", NewFloatingPane), does("New tab", NewTab), line()]);
+            }
             if many {
                 items.push(does(if t.zoomed { "Unzoom" } else { "Zoom" }, Zoom));
             }
             if t.is_floating(id) {
                 items.extend([does("Put back among the others", Float), does(if t.is_pinned(id) { "Unpin" } else { "Pin on top" }, Pin)]);
-            } else {
+            } else if !self.single() {
                 items.push(does("Float", Float));
             }
             if many {
@@ -650,7 +680,8 @@ impl App {
             self.redraw();
         }
         let over = if let Hit::Button(b) = hit { Some(b) } else { None };
-        if std::mem::replace(&mut self.over, over) != over {
+        let hint = if let Hit::Hint(i) = hit { Some(i) } else { None };
+        if (std::mem::replace(&mut self.over, over), std::mem::replace(&mut self.over_hint, hint)) != (over, hint) {
             self.redraw();
         }
         let icon = match hit {
@@ -684,6 +715,23 @@ impl App {
             MouseButton::Right => 2,
             _ => return,
         };
+        if pressed && self.grab.is_none() {
+            let scene = self.scene();
+            let hit = scene.hit(self.mouse.cell);
+            if let (Hit::Hint(i), Some((_, mut keys))) = (&hit, scene.hint) {
+                self.end_renaming(true);
+                if let Some(a) = keys.swap_remove(*i).2.filter(|_| code == 0) {
+                    self.act(a);
+                    self.stay();
+                    // The row may say something else now.
+                    self.hover();
+                }
+                return;
+            }
+        }
+        if pressed {
+            self.leave_keys();
+        }
         if pressed && self.grab.is_none() {
             let hit = self.scene().hit(self.mouse.cell);
             if self.renaming.is_some() {
@@ -735,7 +783,7 @@ impl App {
                     self.activate(id);
                     self.grab = Some(Grab::Pane(id));
                 }
-                Hit::NewTab | Hit::Button(_) | Hit::Nothing => return,
+                Hit::NewTab | Hit::Button(_) | Hit::Hint(_) | Hit::Nothing => return,
             }
         }
         let Some(Grab::Pane(id)) = self.grab else {

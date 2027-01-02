@@ -61,6 +61,7 @@ Example:
       "gpu": "auto", // the display's GPU; or "integrated" / "discrete" (rutty only)
       "font": { "size": 12, "normal": { "family": "JetBrains Mono" } },
       "window": { "padding": { "x": 6 }, "dimensions": { "columns": 200, "lines": 50 } },
+      "single_pane": false, // rutty only; true for the most speed, see Panes and tabs
       "restore": "layout", // after the computer was off; or "text" / "off" (rutty only; see below)
       "scrolling": { "history": 10000, "commands": 5 }, // lines, at most 100000; see Memory
       "output": { "mode": "auto", "fps": "vsync" }, // rutty only; see below
@@ -115,14 +116,16 @@ can do with it. Where a program uses the mouse, that is Shift and a right click.
 | drag the line between two | make one larger |
 | click a tab, or the `+` | go there, or open a new one |
 | drag a tab, double-click it, right-click it | move it, rename it, more |
+| click a key in the last row | the same as pressing it |
 | click a button at the right end of the bar | split right, split down, or open the menu |
 | drag a floating pane's upper edge, or its right or lower one | move it, or resize it |
 
-`"tabs"` says what the bar looks like:
+`"tabs"` says what the two bars look like:
 
-    "tabs": { "bar": "always", "shape": "round", "buttons": true }
+    "tabs": { "bar": "always", "shape": "round", "buttons": true, "hints": "always" }
 
-`"bar": "auto"` shows it only when there are several tabs. `shape` is `"round"`, `"chevron"` as in Zellij, or `"square"`.
+`"bar": "auto"` shows it only when there are several tabs, `"hints": "auto"` the keys in the last row only after the first
+one. `shape` is `"round"`, `"chevron"` as in Zellij, or `"square"`.
 The colors of what rutty draws itself follow those of the text, unless `"colors"` has others:
 
     "colors": { "ui": { "background": "#1e1e1e", "foreground": "#f5e6d3", "accent": "#ff7f50" } }
@@ -142,8 +145,16 @@ others. Alt+F hides and shows them, apart from those that you pin.
 New panes and tabs start in the folder of the one you are in. A pane closes when its shell ends. Closing one in which
 something still runs takes the key twice, and the menu says what would end.
 
-The keys are [Zellij's](default-keybinds.md#panes-and-tabs). After the first one, the last row says what the others
-do. When Zellij itself runs in a pane, these keys go to Zellij. Ctrl+G gives all keys to the program until you press it again.
+The keys are [Zellij's](default-keybinds.md#panes-and-tabs). The last row says what there is, and after the first key
+what the others do. When Zellij itself runs in a pane, these keys go to Zellij. Ctrl+G gives all keys to the program until you press it again.
+
+### One pane only
+
+    "single_pane": true
+
+This is for the most speed: no bars, no panes, no tabs, and a [fixed history](#memory), unless `scrolling.commands` says
+otherwise. The keys for panes and tabs go to the program. For another shell, open another window. It is off by default.
+Panes that are still there from before stay, with the bar, until they are closed.
 
 ## Closing a window
 

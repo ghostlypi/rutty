@@ -801,11 +801,151 @@ def panes_split_by_mouse(s):
 
 
 @test
+def keys_for_tabs_never_trap_the_keyboard(s):
+    """After Ctrl+T somebody may just go on typing, or click. All of that has to arrive in the program."""
+    at = aim(s)
+    t, got = Panes(s), {}
+    group = lambda: (s.key(CTRL, "t"), time.sleep(0.2))
+
+    def do():
+        t.wait(1)
+        group(), s.type("z"), s.type("x")                # a key that means nothing there, and then one that would
+        got["typed"] = t.keys(1)
+        group(), s.click(*at(50, 10)), s.type("x")       # would close the tab
+        got["clicked"] = t.keys(1)
+        group(), time.sleep(5.3), s.type("x")
+        got["waited"] = t.keys(1)
+        group(), s.key(SHIFT), s.key("Escape"), s.type("x")
+        got["escaped"] = t.keys(1)
+        group(), s.key(SHIFT), s.type("n"), t.wait(2)    # Shift alone is no key yet
+        s.type("b")
+        got["new"] = t.keys(2)
+
+    s.picture(after=13000, do=do)
+    same(got, {"typed": b"zx", "clicked": b"zxx", "waited": b"zxxx", "escaped": b"zxxxx", "new": b"b"}, "keys")
+
+
+# Nothing changes its size when there is another tab, which would have the program draw again.
+BARS = "[tabs]\nbar = \"always\""
+
+
+def back_to_a_tab(s, away, later):
+    """A tab prints something while another one is shown. Then it is shown again, and may print more."""
+    t = Panes(s)
+
+    def say(color):
+        with open(f"/proc/{read(s.path('pid1')).decode()}/fd/1", "wb", 0) as f:
+            f.write(b"\x1b[48;2;%d;%d;%dm\x1b[2J" % color)
+
+    def do():
+        t.wait(1)
+        s.key(CTRL, "t"), s.type("n"), t.wait(2)
+        time.sleep(0.3)
+        say((0, 150, 0))
+        time.sleep(away)
+        s.key(ALT, "Left")
+        time.sleep(0.4)
+        if later:
+            say((200, 0, 0))
+
+    p = s.picture(config=BARS, after=6000, do=do)
+    same(p.cell(10, 50), (200, 0, 0) if later else (0, 150, 0), "what it printed last")
+
+
+@test
+def a_tab_shows_what_it_printed_meanwhile(s):
+    back_to_a_tab(s, 0.3, False)
+
+
+@test
+def a_tab_shows_what_it_printed_long_ago(s):
+    back_to_a_tab(s, 1.8, False)
+
+
+@test
+def a_tab_goes_on_after_coming_back(s):
+    back_to_a_tab(s, 0.3, True)
+
+
+@test
+def a_busy_program_goes_on_after_coming_back(s):
+    """As Claude Code does: it draws all the time, in synchronized frames, and wants to know if it has the focus."""
+    job = """import sys,os,time,tty,select
+tty.setraw(0); os.write(1,b'\\x1b[?1004h\\x1b[?25l'); f=open(%r,'wb',0); n=0
+while 1:
+    if select.select([0],[],[],0.05)[0]: f.write(os.read(0,999))
+    n+=1; c=(0,150,0) if os.path.exists(%r) else (200,n%%50,0)
+    os.write(1,b'\\x1b[?2026h\\x1b[H\\x1b[48;2;%%d;%%d;%%dm\\x1b[2J' %% c); time.sleep(0.01); os.write(1,b'\\x1b[?2026l')""" % (s.path("heard"), s.path("green"))
+    t = Panes(s)
+
+    def do():
+        s.key(CTRL, "t"), s.type("n"), t.wait(1)
+        for away in (0.2, 1.5, 0.5):
+            s.key(ALT, "Left"), time.sleep(0.4)
+            s.key(ALT, "Left"), time.sleep(away)
+        s.key(ALT, "Left"), time.sleep(0.5)
+        s.write("green", ""), s.type("x")
+
+    p = s.picture(*python(job), config=BARS, after=8500, do=do)
+    same(p.cell(10, 50), (0, 150, 0), "what it draws now")
+    heard = read(s.path("heard"))
+    assert heard.count(b"\x1b[O") >= 3 and heard.count(b"\x1b[I") >= 3 and heard.endswith(b"x"), heard
+
+
+@test
+def the_last_row_has_buttons(s):
+    """It is there without any key, and a click does what the key does."""
+    at = aim(s)
+    t, got = Panes(s), {}
+    config = """[tabs]\nbar = "always"\n[window.dimensions]\ncolumns = 100\nlines = 28
+[colors.ui]\nbackground = "#102030"\nactive_tab_background = "#ff7f50"\ntab_background = "#f5e6d3\""""
+    row = 29.5
+
+    def do():
+        t.wait(1)
+        got["first"] = t.size(1)
+        s.click(*at(21, row)), s.click(*at(50, 10)), s.type("a")      # pane, and then not after all
+        s.click(*at(30, row)), s.click(*at(10, row)), t.wait(2)       # tab, new
+        s.type("b")
+        s.click(*at(12, row)), s.key(CTRL, "t"), s.type("n")          # lock: all keys are the program's
+        s.click(*at(16, row)), s.type("c")                            # unlock
+        s.move(*at(50, 10))
+        got["keys"] = [t.keys(n) for n in (1, 2)]
+
+    p = s.picture(config=config, after=7000, do=do)
+    same(got, {"first": "100x28", "keys": [b"a", b"b\x14nc"]}, "size and keys")
+    same(p.at(4 * p.cw, 29 * p.ch + 1), (255, 127, 80), "the name of the row")
+    same(p.at(12 * p.cw, 29 * p.ch + 1), (245, 230, 211), "a button")
+    same(p.at(99 * p.cw, 29 * p.ch + 1), (16, 32, 48), "the rest of the row")
+
+
+@test
+def one_pane_only(s):
+    """With that setting there is no bar, and the keys for panes and tabs are the program's."""
+    at = aim(s)
+    t, got = Panes(s), {}
+
+    def do():
+        t.wait(1)
+        got["size"] = t.size(1)
+        s.key(CTRL, "t"), s.type("n"), s.key(ALT, "n")
+        s.click(*at(50.5, 10.5), RIGHT), s.click(*at(53, 10 + 1.5 + 5))
+        time.sleep(1)
+        got["keys"], got["second"] = t.keys(1), t.size(2)
+
+    p = s.picture(config='single_pane = true\n[tabs]\nbar = "always"\n[window.dimensions]\ncolumns = 100\nlines = 30', after=5000, do=do)
+    same(got["size"], "100x30", "all rows are the program's")
+    same(got["keys"], b"\x14n\x1bn", "keys")
+    same(got["second"], "", "a second pane")
+    same(panes(p, (0, 50), (29, 99)), [1, 1], "panes")
+
+
+@test
 def a_bar_with_one_tab(s):
     """It is there from the start, in the colors of the settings, and its buttons work. The shell has the lines that were asked for."""
     at = aim(s)
     t, got = Panes(s), {}
-    config = """[tabs]\nshape = "round"\n[window.dimensions]\ncolumns = 100\nlines = 29
+    config = """[tabs]\nshape = "round"\n[window.dimensions]\ncolumns = 100\nlines = 28
 [colors.ui]\nbackground = "#102030"\nactive_tab_background = "#ff7f50"\ntab_background = "#f5e6d3"\nactive_line = "#20c997\""""
 
     def do():
@@ -820,7 +960,7 @@ def a_bar_with_one_tab(s):
         s.move(*at(50, 10))
 
     p = s.picture(config=config, after=7000, do=do)
-    same(got, {"first": "100x29", "keys": [b"", b"", b"x", b""]}, "size and keys")
+    same(got, {"first": "100x28", "keys": [b"", b"", b"x", b""]}, "size and keys")
     same(panes(p, (5, 10), (5, 70), (25, 70)), [1, 2, 3], "panes")
     tab, other, bar = p.at(3 * p.cw + 1, 1), p.cell(0, 60), p.cell(0, 70)
     same(tab, (255, 127, 80), "the active tab")

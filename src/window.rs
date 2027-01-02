@@ -42,6 +42,8 @@ const BUSY: Duration = Duration::from_secs(10);
 /// Memory is shared out at most this often if it is tight.
 const SHARE: Duration = Duration::from_millis(100);
 const BLINK: Duration = Duration::from_millis(530);
+/// A window with fewer rows has none to spare for the keys.
+const LOW: usize = 6;
 /// How long a notice stays.
 const NOTICE: Duration = Duration::from_millis(1800);
 /// The keeper hears of changes this much later, so that many at once are one.
@@ -165,6 +167,8 @@ pub struct App {
     pub composes: bool,
     blink_on: bool,
     pub blink_at: Option<Instant>,
+    /// When the group of keys in `keys` ends.
+    pub keys_at: Option<Instant>,
     notice: Option<(Instant, String)>,
     title: String,
 
@@ -185,6 +189,9 @@ pub struct App {
     pub others: Vec<(u64, String)>,
     /// The button under the mouse.
     pub over: Option<ui::Button>,
+    pub over_hint: Option<usize>,
+    /// What the last row says at any time.
+    groups: (String, Vec<ui::Hint>),
     /// When memory was last shared out.
     shared_at: Instant,
     tell_at: Option<Instant>,
@@ -193,6 +200,7 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Config, opts: Options, tx: EventLoopProxy<Event>, started: Instant, restricted: bool) -> App {
+        let groups = ui::groups(&cfg);
         App {
             bench: opts.bench.then(Bench::default),
             points: cfg.size,
@@ -227,6 +235,7 @@ impl App {
             composes: false,
             blink_on: true,
             blink_at: None,
+            keys_at: None,
             notice: None,
             started,
             last_draw: started,
@@ -238,6 +247,8 @@ impl App {
             patience: Duration::from_secs(1),
             others: vec![],
             over: None,
+            over_hint: None,
+            groups,
             shared_at: Instant::now(),
             tell_at: None,
             told_what: Value::Null,
@@ -276,12 +287,23 @@ impl App {
 
     /// Where panes go.
     pub fn area(&self) -> Rect {
-        let bar = self.has_bar() as usize;
-        Rect { x: 0, y: bar, w: self.grid.0, h: self.grid.1.saturating_sub(bar).max(1) }
+        let (bar, foot) = (self.has_bar() as usize, (self.has_foot() && self.grid.1 >= LOW) as usize);
+        Rect { x: 0, y: bar, w: self.grid.0, h: self.grid.1.saturating_sub(bar + foot).max(1) }
+    }
+
+    /// There is one pane and there shall not be more. Several can still come from before the setting was made,
+    /// or from another window, and then everything for them is there.
+    pub fn single(&self) -> bool {
+        self.cfg.single && self.panes.len() < 2
     }
 
     fn has_bar(&self) -> bool {
         self.cfg.tab_bar || self.layout.tabs.len() > 1 || self.renaming.is_some()
+    }
+
+    /// Whether the last row is for the keys.
+    pub fn has_foot(&self) -> bool {
+        self.cfg.hint_bar && !self.groups.1.is_empty() && !self.single()
     }
 
     pub fn is_visible(&self, id: Id) -> bool {
@@ -299,9 +321,9 @@ impl App {
             return Err("that window is not there any more".into());
         }
         let mut fonts = self.fonts.take().unwrap().join().map_err(|_| "font loading crashed")??;
-        // The bar is on top of the lines that were asked for.
+        // The bars are on top of the lines that were asked for.
         let grid = if self.initial_grid { (self.cfg.columns, self.cfg.lines) } else { (100, 30) };
-        let grid = (grid.0, grid.1 + self.has_bar() as usize);
+        let grid = (grid.0, grid.1 + self.has_bar() as usize + self.has_foot() as usize);
         let pad = 2 * self.cfg.padding as usize;
         let mut size = LogicalSize::new((grid.0 * fonts.m.w + pad) as f64, (grid.1 * fonts.m.h + pad) as f64);
         if let Some(s) = &stored {
@@ -729,9 +751,13 @@ impl App {
         } else {
             vec![]
         };
+        let foot = self.has_foot() && self.grid.1 >= LOW;
         let hint = match (&self.notice, self.keys) {
-            (Some((_, text)), _) => Some((text.clone(), vec![])),
-            (None, Keys::Normal | Keys::Locked) => None,
+            // While keys do something, "again to close" still needs them.
+            (Some((_, text)), k) => Some((text.clone(), if matches!(k, Keys::Normal | Keys::Locked) { vec![] } else { ui::hints(&self.cfg, k).1 })),
+            (None, Keys::Normal) if foot => Some(self.groups.clone()),
+            (None, Keys::Normal) => None,
+            (None, Keys::Locked) if !foot => None,
             (None, k) => Some(ui::hints(&self.cfg, k)),
         };
         Scene {
@@ -748,6 +774,8 @@ impl App {
             active: tab.active,
             places,
             hint,
+            foot,
+            over_hint: self.over_hint,
             menu: self.menu.clone(),
         }
     }
@@ -779,7 +807,8 @@ impl App {
         for place in &scene.places {
             if let Some(p) = self.panes.get_mut(&place.id) {
                 p.screen.spans.fill(CLEAN);
-                p.dirty |= shot.is_some();
+                // Only what waits for its turn: a picture must not hide that something was forgotten.
+                p.dirty |= shot.is_some() && p.due.is_some();
             }
         }
         for _ in 0..4 {
@@ -1025,7 +1054,8 @@ impl App {
         let visible = self.is_visible(id);
         let (Some(w), Some(p)) = (&self.win, self.panes.get_mut(&id)) else { return };
         if !visible {
-            p.due = None;
+            // It says so only once until it is drawn, so remember that for when it is shown again.
+            (p.due, p.dirty) = (None, true);
             p.changed(Instant::now());
         } else if p.output(&self.cfg, refresh_rate(&w.window), self.last_draw) {
             w.window.request_redraw();
@@ -1168,7 +1198,7 @@ impl ApplicationHandler<Event> for App {
                 }
                 if over(p.look_at) {
                     p.look_on(arrows);
-                    redraw |= p.dirty;
+                    redraw |= p.dirty && shown.contains(id);
                 }
                 if over(p.save_at) {
                     p.save(!shown.contains(id));
@@ -1186,6 +1216,9 @@ impl ApplicationHandler<Event> for App {
             }
             if over(self.tell_at) {
                 self.describe();
+            }
+            if over(self.keys_at) {
+                self.leave_keys();
             }
             if over(self.link_at) {
                 self.ask_for_link();
@@ -1205,7 +1238,7 @@ impl ApplicationHandler<Event> for App {
         let bench = self.bench.is_some().then(|| self.started + Duration::from_secs(1)).filter(|t| *t > Instant::now());
         let notice = self.notice.as_ref().map(|n| n.0);
         let panes = self.panes.values().flat_map(|p| [p.due, p.look_at, p.save_at]);
-        el.set_control_flow(match [self.blink_at, shot, bench, notice, self.tell_at, self.link_at].into_iter().chain(panes).flatten().min() {
+        el.set_control_flow(match [self.blink_at, self.keys_at, shot, bench, notice, self.tell_at, self.link_at].into_iter().chain(panes).flatten().min() {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });
@@ -1229,11 +1262,11 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(_) => self.relayout(),
-            WindowEvent::CursorLeft { .. } if self.over.take().is_some() => self.redraw(),
+            WindowEvent::CursorLeft { .. } if self.over.take().is_some() | self.over_hint.take().is_some() => self.redraw(),
             WindowEvent::ScaleFactorChanged { scale_factor, mut inner_size_writer } => {
                 self.scale = scale_factor;
                 self.relayout();
-                let bar = self.has_bar() as usize;
+                let bar = self.has_bar() as usize + self.has_foot() as usize;
                 if let (true, Some(w)) = (self.initial_grid, &self.win) {
                     // Keep the configured columns and lines at the display's real scale.
                     let m = w.fonts.m;
@@ -1247,6 +1280,9 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::Focused(f) => {
                 (self.focused, self.blink_at) = (f, None);
+                if !f {
+                    self.leave_keys();
+                }
                 self.tell_focus();
                 self.redraw();
             }

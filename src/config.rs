@@ -416,6 +416,10 @@ pub struct Config {
     pub padding: u32,
     /// The bar is there with a single tab too.
     pub tab_bar: bool,
+    /// The last row always says what keys there are.
+    pub hint_bar: bool,
+    /// Only ever one pane: no bar, no keys for panes and tabs, and by default a fixed history. The fastest there is.
+    pub single: bool,
     pub tab_shape: Shape,
     pub tab_buttons: bool,
     /// Of what we draw ourselves.
@@ -561,6 +565,7 @@ impl Config {
         if fps == Some(None) {
             eprintln!("rutty: output.fps must be a number, \"vsync\", \"2x\" (any multiple) or \"uncapped\"");
         }
+        let single = get(t, "single_pane").and_then(Value::as_bool).unwrap_or(false);
         let shape = get(t, "tabs.shape").map(|v| v.as_str().and_then(Shape::parse));
         if shape == Some(None) {
             eprintln!("rutty: tabs.shape must be \"round\", \"chevron\" or \"square\"");
@@ -568,6 +573,10 @@ impl Config {
         let tab_bar = get(t, "tabs.bar").map(|v| ["always", "auto"].iter().position(|n| v.as_str() == Some(n)));
         if tab_bar == Some(None) {
             eprintln!("rutty: tabs.bar must be \"always\" or \"auto\"");
+        }
+        let hint_bar = get(t, "tabs.hints").map(|v| ["always", "auto"].iter().position(|n| v.as_str() == Some(n)));
+        if hint_bar == Some(None) {
+            eprintln!("rutty: tabs.hints must be \"always\" or \"auto\"");
         }
         let ui = {
             let (fore, back) = (pal[256], pal[257]);
@@ -588,7 +597,9 @@ impl Config {
         };
         Config {
             file: None,
-            tab_bar: tab_bar.flatten() != Some(1),
+            tab_bar: tab_bar.flatten() != Some(1) && !single,
+            hint_bar: hint_bar.flatten() != Some(1) && !single,
+            single,
             tab_shape: shape.flatten().unwrap_or_default(),
             tab_buttons: get(t, "tabs.buttons").and_then(Value::as_bool).unwrap_or(true),
             ui,
@@ -600,7 +611,7 @@ impl Config {
             size: size.unwrap_or(if cfg!(target_os = "macos") { 12.0 } else { 11.25 }).clamp(4.0, 100.0) as f32,
             shell,
             history: int("scrolling.history", 10_000).min(100_000) as usize,
-            commands: int("scrolling.commands", 5).min(1000) as usize,
+            commands: int("scrolling.commands", if single { 0 } else { 5 }).min(1000) as usize,
             memory: int("scrolling.memory", 256).clamp(1, 64 << 10) as usize,
             clipboard_read,
             ligatures: get(t, "font.ligatures").and_then(Value::as_bool).unwrap_or(true),
@@ -808,7 +819,12 @@ mod tests {
         let c = |s: &str| Config::from_table(&s.parse().unwrap());
         let d = c("[colors.primary]\nforeground = \"#ffffff\"\nbackground = \"#000000\"");
         assert!(d.tab_bar && d.tab_buttons && d.tab_shape == Shape::Round);
+        assert!(!d.single && d.commands == 5 && d.hint_bar);
+        assert!(!c("[tabs]\nhints = \"auto\"").hint_bar);
         assert_eq!((d.ui.bar, d.ui.active_line, d.ui.active_tab), ((0xffffff, 0x191919), d.palette[10], (0, d.palette[10])));
+        let one = c("single_pane = true\n[tabs]\nbar = \"always\"");
+        assert!(one.single && !one.tab_bar && !one.hint_bar && one.commands == 0);
+        assert_eq!(c("single_pane = true\n[scrolling]\ncommands = 3").commands, 3);
         let c = c("[tabs]\nbar = \"auto\"\nshape = \"chevron\"\nbuttons = false\n[colors.ui]\naccent = \"#ff7f50\"\nactive_line = \"#20c997\"\ntab_background = \"#f5e6d3\"");
         assert!(!c.tab_bar && !c.tab_buttons && c.tab_shape == Shape::Chevron);
         assert_eq!((c.ui.active_tab.1, c.ui.active_line, c.ui.tab.1), (0xff7f50, 0x20c997, 0xf5e6d3));
