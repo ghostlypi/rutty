@@ -274,7 +274,10 @@ of the last 5 commands**, however long. Once a long command is no longer among t
     "scrolling": { "history": 10000, "commands": 5, "memory": 256 }
 
 `history` is the number of lines to keep in any case. `"commands": 0` keeps only those, uncompressed. `memory` is the most that
-may be used, in MB, by all panes of all windows together; when it is full, the oldest lines go even so, which takes millions of lines of ordinary text.
+may be used, in MB, by all panes of a window together. Each window has its own, also while it is closed. When it is full, the
+oldest lines go even so, which takes millions of lines of ordinary text. They go from the pane that was quiet for longest,
+then from other quiet ones, then from those with output, and from the pane you are in last. Every pane keeps its last `history` lines,
+what you have scrolled back to, and its share of half of `memory`, at most an eighth of it.
 When less than an eighth of the computer's memory is free, commands get 32 MB at most.
 
 A command starts where the shell says so (OSC 133, which fish sends by itself), or else when you
@@ -282,8 +285,15 @@ press Enter at the shell. What you do on another computer over SSH is one comman
 shell there says where its own start. A pane that runs a program without a shell counts as one command.
 
 A line that scrolls away is stored with 1, 4 or 8 bytes per character, depending on what is in it:
-plain ASCII takes 1, colours take 8. What is further back than the newest 1 MB is compressed (Zstandard) by another thread, which
-only gets the time that nothing else wants, most logs to a tenth or less of their size. Nothing is lost, and a long history does not slow output down.
+plain ASCII takes 1, colours take 8. It is compressed later (Zstandard), most logs to a tenth or less of their size:
+
+- **While output pours in, or other programs need every processor, it waits.** A thread that only gets idle time
+  compresses it in the next gap, a few hundred MB a second.
+- **When too much waits it is urgent,** and compressed at once, by several threads. That is at five eighths of `memory`, or
+  right away if the computer is short of memory. Output may be a little slower then.
+- **Waiting never costs text.** Before the oldest lines go, everything is compressed.
+
+So a flood of text may take up to `memory` for a moment, and a second later what it takes compressed.
 Changing the width of a window wraps all of it anew: a third of a second for a few million lines.
 
 | After a flood of text | Memory |

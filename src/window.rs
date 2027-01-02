@@ -37,6 +37,10 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::raw_window_handle::RawDisplayHandle;
 use winit::window::{CursorIcon, Theme, Window, WindowId};
 
+/// A pane without output for so long is quiet.
+const BUSY: Duration = Duration::from_secs(10);
+/// Memory is shared out at most this often if it is tight.
+const SHARE: Duration = Duration::from_millis(100);
 const BLINK: Duration = Duration::from_millis(530);
 /// How long a notice stays.
 const NOTICE: Duration = Duration::from_millis(1800);
@@ -179,8 +183,8 @@ pub struct App {
     patience: Duration,
     /// The other windows, and what they take: sessions and bytes.
     pub others: Vec<(u64, String)>,
-    elsewhere: (usize, usize),
-    used: usize,
+    /// When memory was last shared out.
+    shared_at: Instant,
     tell_at: Option<Instant>,
     told_what: Value,
 }
@@ -231,8 +235,7 @@ impl App {
             link_at: None,
             patience: Duration::from_secs(1),
             others: vec![],
-            elsewhere: (0, 0),
-            used: 0,
+            shared_at: Instant::now(),
             tell_at: None,
             told_what: Value::Null,
         }
@@ -621,18 +624,34 @@ impl App {
         }
     }
 
-    /// All sessions everywhere get as much memory as the settings say.
+    /// The panes of this window share what the settings say. The active one comes first, then those with
+    /// output, then those that are visible. What was quiet for longest gives up its oldest lines first.
     fn budget(&mut self) {
-        let used: Vec<usize> = self.panes.values().map(|p| p.session.memory()).collect();
-        let (n, bytes) = self.elsewhere;
-        let all = (self.cfg.memory << 20).saturating_sub(bytes);
-        for (most, p) in keeper::share(all, &used, used.len() + n).into_iter().zip(self.panes.values()) {
-            p.session.term.lock().set_memory(most);
+        self.shared_at = Instant::now();
+        let all = self.cfg.memory << 20;
+        let active = self.layout.tab().active;
+        let shown: Vec<Id> = self.layout.tab().places(self.area()).iter().map(|p| p.id).collect();
+        if let Some(p) = self.panes.get_mut(&active) {
+            p.used = self.shared_at;
         }
-        let used: usize = used.iter().sum();
-        if let Some(l) = &self.link && used.abs_diff(self.used) > (self.cfg.memory << 20) / 32 {
-            l.used(used);
-            self.used = used;
+        let mut panes: Vec<_> = self.panes.values_mut().map(|p| (p.session.memory(), p)).collect();
+        panes.sort_by_key(|(_, p)| {
+            let quiet = p.used.elapsed();
+            (p.id != active, quiet > BUSY, !shown.contains(&p.id), quiet)
+        });
+        let shares = keeper::share(all, &panes.iter().map(|p| p.0).collect::<Vec<_>>());
+        for ((keep, most), (used, p)) in shares.into_iter().zip(panes) {
+            let mut term = p.session.term.lock();
+            let most = if keep < used { keep } else { most };
+            term.set_memory(most, rutty_term::lax(all));
+            // When the computer is short of memory, there is less for the quiet ones too.
+            let less = (keep < used || p.id != active) && term.shrink(most);
+            drop(term);
+            if less {
+                // What is saved still has those lines.
+                p.save(!shown.contains(&p.id));
+                p.dirty = true;
+            }
         }
     }
 
@@ -652,13 +671,10 @@ impl App {
             }
             Message::Down => {
                 // All goes on without it, and maybe there is another one soon.
-                (self.link, self.others, self.elsewhere) = (None, vec![], (0, 0));
+                (self.link, self.others) = (None, vec![]);
                 self.link_at = Some(Instant::now() + self.patience);
             }
-            Message::Others { windows, panes, bytes } => {
-                (self.others, self.elsewhere) = (windows, (panes, bytes));
-                self.budget();
-            }
+            Message::Others(windows) => self.others = windows,
             Message::Pane { id, what, handles } => match self.adopt(id, handles, &what, self.cell()) {
                 Ok(()) => {
                     self.layout.add_tab(id);
@@ -1151,8 +1167,12 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             due.into_iter().for_each(|id| self.output(id));
-            if saved {
+            // Or as soon as it gets tight, since several panes can fill up what is left at the same time.
+            let all = self.cfg.memory << 20;
+            if saved || rutty_term::in_use() > all - all / 16 && self.shared_at.elapsed() > SHARE {
                 self.budget();
+            }
+            if saved {
                 self.describe_soon();
             }
             if over(self.tell_at) {

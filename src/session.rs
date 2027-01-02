@@ -130,6 +130,7 @@ impl Session {
             vault.iter().for_each(|v| t.share(v.clone()));
             t
         });
+        vault.iter().for_each(|v| v.read_all());
         let cell = proxy.graphics.lock().unwrap().cell;
         Self::run(Child::adopt(handles.file, handles.pidfd), term, proxy, vault, (cell.0 as usize, cell.1 as usize), cfg)
     }
@@ -154,19 +155,33 @@ impl Session {
         Ok(Session { term, pty, file, pidfd, graphics, flow, pending, vault })
     }
 
-    fn state(&self, all: bool) -> Vec<u8> {
+    /// Where others find it if we are gone all of a sudden. And tidy up. Returns whether there is soon
+    /// more of that to do, even if nothing comes.
+    pub fn save(&self) -> bool {
+        let Some(v) = &self.vault else { return self.term.lock().tidy() };
+        // Output that waits to be packed goes there once, and not each time. The program can write meanwhile.
+        let new = self.term.lock().unsaved();
+        let mut new = new.into_iter().peekable();
+        while new.peek().is_some() {
+            // A little at a time, since it is there twice until it is taken.
+            new.by_ref().take(16).for_each(|b| b.store(v));
+            self.term.lock().take_stored();
+        }
         let mut o = Out::default();
         o.num(FORMAT);
-        let term = self.term.lock();
-        term.save(&mut o, all);
+        let mut term = self.term.lock();
+        let more = term.tidy();
+        // What is let go after this may be in what we write now.
+        let late = v.late();
+        term.save(&mut o, false);
         self.graphics.lock().unwrap().save(&mut o);
-        o.0
-    }
-
-    /// Where others find it if we are gone all of a sudden.
-    pub fn save(&self) {
-        if let Some(v) = &self.vault && let Err(e) = v.save(&self.state(false)) {
-            eprintln!("rutty: cannot save a session: {e}");
+        drop(term);
+        match v.save_without(&o.0, late) {
+            Ok(late) => more || late,
+            Err(e) => {
+                eprintln!("rutty: cannot save a session: {e}");
+                more
+            }
         }
     }
 
@@ -188,15 +203,15 @@ impl Session {
         stopped && self.vault.is_some()
     }
 
-    /// Bytes that the program's output takes in all.
+    /// Bytes that the program's output takes, without what will be much smaller soon.
     pub fn memory(&self) -> usize {
-        self.term.lock().memory()
+        self.term.lock().firm_memory()
     }
 }
 
 fn read(state: &[u8], cfg: &Config, proxy: &Proxy, vault: &Option<Arc<Vault>>) -> Option<Term<Proxy>> {
     let mut i = In(state);
-    if i.num()? != FORMAT {
+    if !(1..=FORMAT).contains(&i.num()?) {
         return None;
     }
     let term = Term::load(&mut i, settings(cfg), proxy.clone(), vault.clone())?;

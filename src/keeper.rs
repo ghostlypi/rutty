@@ -220,8 +220,8 @@ pub enum Message {
     Down,
     /// It wants to hear everything once more.
     Again,
-    /// The other windows, and what they take: sessions and bytes.
-    Others { windows: Vec<(u64, String)>, panes: usize, bytes: usize },
+    /// The other windows.
+    Others(Vec<(u64, String)>),
     /// A pane that somebody moved here.
     Pane { id: Id, what: Value, handles: Handles },
 }
@@ -250,9 +250,6 @@ impl Link {
     pub fn window(&self, what: &Value) {
         self.say(json!({ "do": "window", "what": what }));
     }
-    pub fn used(&self, bytes: usize) {
-        self.say(json!({ "do": "used", "bytes": bytes }));
-    }
     /// The pane is to go on in another window, which may not exist yet. We must be done with it.
     pub fn pass(&self, id: Id, to: u64, what: Value) -> bool {
         self.say(json!({ "do": "pass", "id": id, "to": to, "what": what }))
@@ -264,11 +261,9 @@ impl Link {
         let _ = std::thread::Builder::new().name("keeper".into()).stack_size(256 << 10).spawn(move || {
             while let Ok((v, fds)) = wire.receive() {
                 match v["do"].as_str() {
-                    Some("others") => tell(Message::Others {
-                        windows: v["windows"].as_array().into_iter().flatten().filter_map(|w| Some((w[0].as_u64()?, w[1].as_str()?.to_owned()))).collect(),
-                        panes: v["panes"].as_u64().unwrap_or(0) as usize,
-                        bytes: v["bytes"].as_u64().unwrap_or(0) as usize,
-                    }),
+                    Some("others") => tell(Message::Others(
+                        v["windows"].as_array().into_iter().flatten().filter_map(|w| Some((w[0].as_u64()?, w[1].as_str()?.to_owned()))).collect(),
+                    )),
                     Some("again") => tell(Message::Again),
                     Some("pane") => if let (Some(id), Some(handles)) = (v["id"].as_u64(), handles(fds)) {
                         tell(Message::Pane { id, what: v["what"].clone(), handles });
@@ -445,7 +440,6 @@ struct Window {
     client: Option<usize>,
     /// When it was closed: the last one comes back first.
     closed: u64,
-    used: usize,
 }
 
 struct Kept {
@@ -717,10 +711,6 @@ impl Keeper {
                 }
                 self.file_soon();
             },
-            Some("used") => if let Some(w) = self.window_of(c).and_then(|w| self.windows.get_mut(&w)) {
-                w.used = v["bytes"].as_u64().unwrap_or(0) as usize;
-                self.tell_others();
-            },
             Some("pass") => if let (Some(id), Some(to)) = (id, v["to"].as_u64()) {
                 self.pass(id, to, &v["what"]);
             },
@@ -754,7 +744,7 @@ impl Keeper {
             // One of ours that lost us comes back with what it had.
             let what = self.windows.get(&key).map_or(Value::Null, |w| w.what.clone());
             if v["take"].is_null() || v["take"].is_string() {
-                self.windows.insert(key, Window { what, client: Some(c), closed: 0, used: 0 });
+                self.windows.insert(key, Window { what, client: Some(c), closed: 0 });
             }
             let _ = wire.send(&welcome, &[]);
             return self.tell_others();
@@ -790,7 +780,7 @@ impl Keeper {
         let Some(key) = self.window_of(c) else { return };
         self.count += 1;
         if let Some(w) = self.windows.get_mut(&key) {
-            (w.client, w.closed, w.used) = (None, self.count, 0);
+            (w.client, w.closed) = (None, self.count);
         }
         let ids: Vec<Id> = self.sessions.iter().filter(|s| s.1.window == key).map(|s| *s.0).collect();
         // It may have been killed before it said so.
@@ -838,7 +828,7 @@ impl Keeper {
                 let mut panes = serde_json::Map::new();
                 panes.insert(id.to_string(), what.clone());
                 let what = json!({ "layout": Layout::new(id).save(), "panes": panes, "title": what["title"] });
-                self.windows.insert(to, Window { what, client: None, closed: self.count, used: 0 });
+                self.windows.insert(to, Window { what, client: None, closed: self.count });
                 self.watch(id);
             }
         }
@@ -931,11 +921,23 @@ impl Keeper {
     }
 
     /// All sessions together get as much memory as the settings say.
+    /// A window has its own memory, also while it is closed.
     fn budget(&self) {
         let all = self.cfg.memory << 20;
-        let elsewhere: usize = self.windows.values().map(|w| w.used).sum();
-        let live: Vec<_> = self.sessions.values().filter_map(|s| s.live.as_ref()).map(|l| (l, l.memory())).collect();
-        share(all.saturating_sub(elsewhere), &live.iter().map(|l| l.1).collect::<Vec<_>>(), self.sessions.len()).into_iter().zip(&live).for_each(|(most, l)| l.0.term.lock().set_memory(most));
+        for window in self.windows.keys() {
+            let mut live: Vec<_> = self.sessions.values().filter(|s| s.window == *window).filter_map(|s| s.live.as_ref()).map(|l| (l, l.memory())).collect();
+            // Nobody looks at any of them, so the short ones stay whole.
+            live.sort_by_key(|l| l.1);
+            for ((keep, most), (l, used)) in share(all, &live.iter().map(|l| l.1).collect::<Vec<_>>()).into_iter().zip(live) {
+                let mut term = l.term.lock();
+                term.set_memory(if keep < used { keep } else { most }, rutty_term::lax(all));
+                let less = keep < used && term.shrink(keep);
+                drop(term);
+                if less {
+                    l.save();
+                }
+            }
+        }
     }
 
     fn term(&mut self, id: Id, e: TermEvent) {
@@ -1002,9 +1004,7 @@ impl Keeper {
         for (key, w) in &self.windows {
             let Some(wire) = w.client.and_then(|c| self.clients.get(&c)) else { continue };
             let others: Vec<Value> = self.windows.iter().filter(|o| o.0 != key && o.1.client.is_some()).map(titled).collect();
-            let bytes: usize = self.windows.iter().filter(|o| o.0 != key).map(|o| o.1.used).sum();
-            let panes = self.sessions.values().filter(|s| s.window != *key).count();
-            let _ = wire.send(&json!({ "do": "others", "windows": others, "bytes": bytes, "panes": panes }), &[]);
+            let _ = wire.send(&json!({ "do": "others", "windows": others }), &[]);
         }
     }
 
@@ -1048,7 +1048,7 @@ impl Keeper {
         for w in v["windows"].as_array().into_iter().flatten() {
             let (Some(key), Some(l)) = (w["key"].as_u64(), Layout::load(&w["what"]["layout"])) else { continue };
             self.count = self.count.max(w["closed"].as_u64().unwrap_or(0));
-            self.windows.insert(key, Window { what: w["what"].clone(), client: None, closed: w["closed"].as_u64().unwrap_or(0), used: 0 });
+            self.windows.insert(key, Window { what: w["what"].clone(), client: None, closed: w["closed"].as_u64().unwrap_or(0) });
             for id in l.ids() {
                 self.sessions.insert(id, Kept { window: key, handles: None, live: None, bytes: 0, written: None });
             }
@@ -1075,7 +1075,9 @@ impl Keeper {
         let mut jobs = vec![];
         for (id, s) in &mut self.sessions {
             if s.live.is_some() {
-                s.live.iter().for_each(Session::save);
+                s.live.iter().for_each(|l| {
+                    l.save();
+                });
             }
             let Some(vault) = s.handles.as_ref().and_then(|h| h.vault.try_clone().ok()) else { continue };
             let changed = vault.metadata().and_then(|m| m.modified()).ok();
@@ -1139,7 +1141,7 @@ impl Keeper {
         let state = json!({
             "listener": stay(self.listener.as_raw_fd()), "lock": stay(self.lock.as_raw_fd()), "sessions": sessions, "count": self.count, "restore": self.restore.name(), "config": self.cfg.file, "later": later,
             "clients": self.clients.iter().map(|(n, w)| json!([n, stay(w.socket.as_raw_fd())])).collect::<Vec<_>>(),
-            "windows": self.windows.iter().map(|(k, w)| json!({ "key": k, "what": w.what, "client": w.client, "closed": w.closed, "used": w.used })).collect::<Vec<_>>(),
+            "windows": self.windows.iter().map(|(k, w)| json!({ "key": k, "what": w.what, "client": w.client, "closed": w.closed })).collect::<Vec<_>>(),
         });
         let error = (|| {
             let mut f = memory()?;
@@ -1178,7 +1180,7 @@ impl Keeper {
         }
         for w in list(&o["windows"]) {
             let Some(key) = w["key"].as_u64() else { continue };
-            self.windows.insert(key, Window { what: w["what"].clone(), client: w["client"].as_u64().map(|c| c as usize), closed: w["closed"].as_u64().unwrap_or(0), used: w["used"].as_u64().unwrap_or(0) as usize });
+            self.windows.insert(key, Window { what: w["what"].clone(), client: w["client"].as_u64().map(|c| c as usize), closed: w["closed"].as_u64().unwrap_or(0) });
         }
         for s in list(&o["sessions"]) {
             let (Some(id), Some(window)) = (s["id"].as_u64(), s["window"].as_u64()) else { continue };
@@ -1198,12 +1200,26 @@ impl Keeper {
     }
 }
 
-/// Each may use what the others leave, but at least an equal part. `used` is by those that matter here,
-/// of `n` in all.
-pub fn share(all: usize, used: &[usize], n: usize) -> Vec<usize> {
-    let part = all / n.max(used.len()).max(1);
-    let taken: usize = used.iter().map(|u| (*u).max(part / 8)).sum();
-    used.iter().map(|u| all.saturating_sub(taken - (*u).max(part / 8)).max(part)).collect()
+/// For each pane of a window, of which the first matters most: what it can keep of what it uses, and the
+/// most it may use until this is looked at again. The first may take all that the others can give up, even
+/// before they do: it must not lose lines only because it is faster than we look.
+pub fn share(all: usize, used: &[usize]) -> Vec<(usize, usize)> {
+    // So much is free after somebody had to give something up, or is about to.
+    let room = all / 16;
+    let full = used.iter().sum::<usize>() > all - room;
+    // And so much nobody has to give up.
+    let part = (all / 8).min(all / 2 / used.len().max(1));
+    let mut later: usize = used.iter().map(|u| *u.min(&part)).sum();
+    let first = all.saturating_sub(later - used.first().map_or(0, |u| *u.min(&part)));
+    let mut left = all;
+    let keep: Vec<usize> = used.iter().enumerate().map(|(i, u)| {
+        later -= u.min(&part);
+        let most = left.saturating_sub(later + if full && i > 0 { room * 2 } else { 0 });
+        let keep = *u.min(&most.max(part));
+        left = left.saturating_sub(keep);
+        keep
+    }).collect();
+    keep.into_iter().enumerate().map(|(i, k)| (k, if i == 0 { first.max(k + left) } else { k + left })).collect()
 }
 
 /// Never half of it, also if the computer stops right now.
@@ -1254,8 +1270,14 @@ mod tests {
 
     #[test]
     fn memory_is_shared_out() {
-        assert_eq!(share(1000, &[0], 1), [1000]);
-        assert_eq!(share(1000, &[0, 600], 2), [500, 938]);
-        assert_eq!(share(1000, &[900, 900], 4), [250, 250]);
+        // While there is room, each may have all of it, and nobody gives anything up.
+        assert_eq!(share(1600, &[0]), [(0, 1600)]);
+        assert_eq!(share(1600, &[0, 600]), [(0, 1400), (600, 1600)]);
+        assert_eq!(share(1600, &[1550]), [(1550, 1600)]);
+        // Then those that matter least do, and a bit more so that it is not time again at once.
+        assert_eq!(share(1600, &[900, 300, 400]), [(900, 1200), (300, 500), (200, 400)]);
+        // Down to a small part, which stays. What is next gives up the rest.
+        assert_eq!(share(1600, &[900, 300, 500]), [(900, 1200), (300, 500), (200, 400)]);
+        assert_eq!(share(1600, &[1200, 300, 100]), [(1200, 1300), (200, 300), (100, 200)]);
     }
 }

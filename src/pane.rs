@@ -76,6 +76,8 @@ pub struct Pane {
     drawn_bytes: u64,
     seen_bytes: u64,
     saved_bytes: u64,
+    /// When something last came, as far as `save` saw, or when it was last the active one.
+    pub used: Instant,
     pub save_at: Option<Instant>,
     row: Vec<rutty_term::Cell>,
 }
@@ -112,6 +114,7 @@ impl Pane {
             drawn_bytes: 0,
             seen_bytes: 0,
             saved_bytes: 0,
+            used: Instant::now(),
             save_at: Some(Instant::now() + SAVE),
             row: vec![],
             session,
@@ -228,7 +231,10 @@ impl Pane {
     /// `hidden`: nobody draws it, so it is told here that it may report new output again.
     pub fn save(&mut self, hidden: bool) {
         self.save_at = None;
-        self.saved_bytes = self.bytes();
+        let bytes = self.bytes();
+        if std::mem::replace(&mut self.saved_bytes, bytes) != bytes {
+            self.used = Instant::now();
+        }
         if hidden {
             self.session.pending.store(false, Ordering::Release);
             let mut t = self.session.term.lock();
@@ -237,7 +243,9 @@ impl Pane {
                 g.drop_unused(t.links());
             }
         }
-        self.session.save();
+        if self.session.save() {
+            self.save_at = Some(Instant::now() + SAVE);
+        }
     }
 
     /// Look for errors, a little at a time so that nothing waits for it, and say how many there are.

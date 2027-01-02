@@ -913,6 +913,55 @@ def output_in_panes_at_once(s):
         same(p.pixels(28 - line, 1, 5), p.pixels(13 - line, 52, 5), f"line {line} from below in the upper one")
 
 
+# Writes lots of lines that do not get much smaller when packed. Every eighth has the next number as its colour.
+FILLS = """#!/usr/bin/python3 -I
+import os, sys, time, random
+d = %r
+for n in range(1, 99):
+    try: os.close(os.open(f"{d}/pane{n}", os.O_CREAT | os.O_EXCL)); break
+    except FileExistsError: pass
+r = random.Random(n)
+for i in range(0, 240000, 1000):
+    sys.stdout.write("".join(f"\\x1b[48;2;{k>>11};{k>>3&255};77m{r.getrandbits(144):036x}\\x1b[K\\x1b[m\\r\\n" for k in range(i, i + 1000)))
+sys.stdout.flush()
+open(f"{d}/full{n}", "w")
+time.sleep(60)
+"""
+
+
+@test
+def quiet_panes_make_room(s):
+    """Two panes that do not fit together: the one that is not in use loses old lines, unless somebody reads them."""
+    s.env["SHELL"] = s.write("fills.sh", FILLS % s.dir)
+    os.chmod(s.env["SHELL"], 0o755)
+
+    def oldest(reading):
+        for f in ("pane1", "pane2", "full1", "full2"):
+            if os.path.exists(s.path(f)):
+                os.remove(s.path(f))
+
+        def do():
+            until(lambda: os.path.exists(s.path("full1")), 10, "the first pane")
+            time.sleep(1.5)
+            if reading:
+                s.key(SHIFT, "Home")
+            s.key(CTRL, "p"), s.type("r")
+            until(lambda: os.path.exists(s.path("full2")), 10, "the second pane")
+            time.sleep(2.5)
+            s.key(SHIFT, "Home"), s.key(ALT, "Left"), s.key(SHIFT, "Home")
+            time.sleep(0.3)
+
+        p = s.picture(config="[scrolling]\nhistory = 1000\nmemory = 8", after=9000, do=do)
+        colors = [p.cell(5, col) for col in (45, 95)]
+        assert all(c[2] == 77 for c in colors), f"no text there: {colors}"
+        return [c[0] << 8 | c[1] for c in colors]
+
+    quiet, used = oldest(False)
+    assert used < 3, f"the pane in use lost its first {used * 8} lines"
+    assert 240000 // 8 // 2 < quiet < 239000 // 8, f"the quiet one starts at line {quiet * 8}"
+    quiet, used = oldest(True)
+    assert quiet < 3, f"what was being read is gone, up to line {quiet * 8}"
+
 # Sessions without a window.
 
 
