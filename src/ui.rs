@@ -1,6 +1,7 @@
 //! What the window draws itself: the tab bar, lines between panes, frames, the menu and the hints.
 //! All of it is cells, like the text.
-use crate::config::{Action, Config, Keys, mix};
+use crate::boxdraw;
+use crate::config::{Action, Config, Keys};
 use crate::font::Fonts;
 use crate::layout::{Border, Id, Place, Rect, Side};
 use crate::screen::{Atlas, Cell};
@@ -9,6 +10,66 @@ use unicode_width::UnicodeWidthChar;
 /// Widest tab.
 const TAB: usize = 28;
 const PLUS: usize = 3;
+/// Width of a button at the right end, and the narrowest window that has them.
+const BUTTON: usize = 4;
+const ROOM: usize = 40;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Button {
+    Right,
+    Down,
+    Menu,
+}
+
+const BUTTONS: [(Button, u32, &str); 3] = [
+    (Button::Right, boxdraw::SPLIT_RIGHT, "Split right"),
+    (Button::Down, boxdraw::SPLIT_DOWN, "Split down"),
+    (Button::Menu, boxdraw::MENU, "Menu"),
+];
+
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub enum Shape {
+    #[default]
+    Round,
+    Chevron,
+    Square,
+}
+
+impl Shape {
+    pub fn parse(s: &str) -> Option<Shape> {
+        Some(match s {
+            "round" => Shape::Round,
+            "chevron" => Shape::Chevron,
+            "square" => Shape::Square,
+            _ => return None,
+        })
+    }
+    /// What a tab needs beside its number and its name.
+    fn extra(self) -> usize {
+        match self {
+            Shape::Round => 4,
+            Shape::Chevron => 5,
+            Shape::Square => 3,
+        }
+    }
+}
+
+/// The colors of what we draw: text and background where there are two.
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub struct Colors {
+    /// The bar, the menu and the hints.
+    pub bar: (u32, u32),
+    /// What is less important there.
+    pub soft: u32,
+    pub accent: u32,
+    pub tab: (u32, u32),
+    pub active_tab: (u32, u32),
+    /// A tab that rang.
+    pub bell: u32,
+    /// Between panes, and around the active one.
+    pub line: u32,
+    pub active_line: u32,
+}
 
 /// A row of the menu.
 #[derive(Clone, PartialEq, Debug)]
@@ -44,6 +105,10 @@ pub struct Scene {
     /// None while there is only one. And whether something rang in it.
     pub tabs: Vec<(String, bool)>,
     pub at: usize,
+    pub shape: Shape,
+    /// At the right end of the bar, and the one under the mouse.
+    pub buttons: bool,
+    pub over: Option<Button>,
     /// The name being typed for the current one.
     pub renaming: Option<String>,
     pub places: Vec<Place>,
@@ -61,6 +126,7 @@ pub struct Scene {
 pub enum Hit {
     Tab(usize),
     NewTab,
+    Button(Button),
     Border(Border),
     /// The upper edge of a floating pane, and its lower corner or an edge next to that.
     Title(Id),
@@ -95,10 +161,10 @@ fn cut(s: &str, room: usize) -> String {
 
 /// Where each tab is in the bar. Those that do not fit are left out, but never the current one.
 fn tab_spots(scene: &Scene) -> Vec<(usize, usize, usize)> {
-    let room = scene.cols.saturating_sub(PLUS);
+    let room = scene.cols.saturating_sub(PLUS + scene.buttons_width());
     let name = |i: usize| if i == scene.at && scene.renaming.is_some() { scene.renaming.as_deref().unwrap_or_default() } else { &scene.tabs[i].0 };
-    let mut widths: Vec<usize> = (0..scene.tabs.len()).map(|i| (width(name(i)) + 3 + (i == scene.at && scene.renaming.is_some()) as usize + (i + 1).to_string().len()).min(TAB)).collect();
-    let least = 6;
+    let mut widths: Vec<usize> = (0..scene.tabs.len()).map(|i| (width(name(i)) + scene.shape.extra() + (i == scene.at && scene.renaming.is_some()) as usize + (i + 1).to_string().len()).min(TAB)).collect();
+    let least = 3 + scene.shape.extra();
     while widths.iter().sum::<usize>() > room && let Some(most) = widths.iter_mut().max().filter(|w| **w > least) {
         *most -= 1;
     }
@@ -115,6 +181,10 @@ fn tab_spots(scene: &Scene) -> Vec<(usize, usize, usize)> {
 }
 
 impl Scene {
+    fn buttons_width(&self) -> usize {
+        if self.buttons && self.cols >= ROOM { BUTTONS.len() * BUTTON } else { 0 }
+    }
+
     /// A single pane and nothing else.
     pub fn plain(&self) -> bool {
         self.tabs.is_empty() && self.hint.is_none() && self.menu.is_none() && self.borders.is_empty() && self.places.len() == 1 && self.places[0].frame.is_none()
@@ -143,7 +213,10 @@ impl Scene {
             return match spots.iter().find(|s| (s.1..s.1 + s.2).contains(&at.0)) {
                 Some(s) => Hit::Tab(s.0),
                 None if (end..end + PLUS).contains(&at.0) => Hit::NewTab,
-                None => Hit::Nothing,
+                None => {
+                    let from = self.cols - self.buttons_width();
+                    at.0.checked_sub(from).and_then(|x| BUTTONS.get(x / BUTTON)).map_or(Hit::Nothing, |b| Hit::Button(b.0))
+                }
             };
         }
         for p in self.places.iter().rev() {
@@ -175,6 +248,15 @@ impl Paper<'_> {
             self.cells.iter_mut().skip(y * self.cols + r.x).take(r.w).for_each(|c| *c = with);
         }
     }
+    /// One of those in `boxdraw`.
+    fn shape(&mut self, x: usize, y: usize, code: u32, cells: usize, (fg, bg): (u32, u32)) {
+        let glyph = char::from_u32(code).map_or(0, |c| self.atlas.letter(self.fonts, c, false, cells));
+        for i in 0..cells {
+            if let Some(cell) = self.cells.get_mut(y * self.cols + x + i) {
+                *cell = Some(Cell([glyph + i as u32, fg, bg, fg]));
+            }
+        }
+    }
     /// Returns where it ends.
     fn text(&mut self, mut x: usize, y: usize, s: &str, (fg, bg): (u32, u32), bold: bool) -> usize {
         for c in s.chars() {
@@ -195,11 +277,9 @@ impl Paper<'_> {
     }
 }
 
-/// What the window draws over and around its panes.
-pub fn paint(scene: &Scene, atlas: &mut Atlas, fonts: &mut Fonts, palette: &[u32; 269]) -> Vec<Option<Cell>> {
-    let (fore, back) = (palette[256], palette[257]);
-    let (bar, here, line, accent) = (mix(back, fore, 10), mix(back, fore, 28), mix(back, fore, 35), palette[10]);
-    let soft = mix(back, fore, 65);
+/// What the window draws over and around its panes. With the colors of text in them.
+pub fn paint(scene: &Scene, atlas: &mut Atlas, fonts: &mut Fonts, colors: &Colors, (text, back): (u32, u32)) -> Vec<Option<Cell>> {
+    let Colors { bar: (fore, bar), soft, accent, line, active_line, .. } = *colors;
     let mut p = Paper { cols: scene.cols, cells: vec![None; scene.cols * scene.rows], atlas, fonts };
 
     // Lines between panes, which meet where they meet.
@@ -220,7 +300,7 @@ pub fn paint(scene: &Scene, atlas: &mut Atlas, fonts: &mut Fonts, palette: &[u32
                     _ => '─',
                 };
                 let near = active.is_some_and(|a| x + 1 >= a.x && x <= a.x + a.w && y + 1 >= a.y && y <= a.y + a.h);
-                p.text(x, y, c.encode_utf8(&mut [0; 4]), (if near { accent } else { line }, back), false);
+                p.text(x, y, c.encode_utf8(&mut [0; 4]), (if near { active_line } else { line }, back), false);
             }
         }
     }
@@ -228,7 +308,7 @@ pub fn paint(scene: &Scene, atlas: &mut Atlas, fonts: &mut Fonts, palette: &[u32
     for place in &scene.places {
         let Some(f) = place.frame else { continue };
         p.clear(f, None);
-        let colors = (if place.id == scene.active { accent } else { line }, back);
+        let colors = (if place.id == scene.active { active_line } else { line }, back);
         let across = "─".repeat(f.w.saturating_sub(2));
         p.text(f.x, f.y, &format!("╭{across}╮"), colors, false);
         for y in f.y + 1..(f.y + f.h).saturating_sub(1) {
@@ -240,7 +320,7 @@ pub fn paint(scene: &Scene, atlas: &mut Atlas, fonts: &mut Fonts, palette: &[u32
         let pin = if place.pinned { "• " } else { "" };
         let title = cut(&format!("{pin}{title}"), f.w.saturating_sub(6));
         if !title.is_empty() {
-            p.text(f.x + 2, f.y, &format!(" {title} "), (fore, back), false);
+            p.text(f.x + 2, f.y, &format!(" {title} "), (text, back), false);
         }
     }
 
@@ -250,18 +330,50 @@ pub fn paint(scene: &Scene, atlas: &mut Atlas, fonts: &mut Fonts, palette: &[u32
         for (i, x, w) in tab_spots(scene) {
             let typed = scene.renaming.as_ref().filter(|_| i == scene.at);
             let (name, rang) = &scene.tabs[i];
-            let colors = (if i == scene.at { fore } else if *rang { palette[11] } else { soft }, if i == scene.at { here } else { bar });
-            p.clear(Rect { x, y: 0, w, h: 1 }, Some(Cell([0, colors.0, colors.1, colors.0])));
-            let number = format!(" {} ", i + 1);
-            let at = p.text(x, 0, &number, (if i == scene.at { accent } else { colors.0 }, colors.1), false);
-            let name = cut(typed.unwrap_or(name), (x + w - at).saturating_sub(1 + typed.is_some() as usize));
-            let at = p.text(at, 0, &name, colors, i == scene.at);
+            let here = i == scene.at;
+            let (mut fg, bg) = if here { colors.active_tab } else { colors.tab };
+            if *rang && !here {
+                fg = colors.bell;
+            }
+            // What is around the text: the ends, and a gap to the next one.
+            let (from, to) = match scene.shape {
+                Shape::Round => (x + 1, x + w - 2),
+                Shape::Chevron => (x + 1, x + w - 1),
+                Shape::Square => (x, x + w),
+            };
+            p.clear(Rect { x: from, y: 0, w: to - from, h: 1 }, Some(Cell([0, fg, bg, fg])));
+            match scene.shape {
+                Shape::Round => {
+                    p.shape(x, 0, boxdraw::LEFT, 1, (bg, bar));
+                    p.shape(to, 0, boxdraw::RIGHT, 1, (bg, bar));
+                }
+                Shape::Chevron => {
+                    p.shape(x, 0, 0xe0b0, 1, (bar, bg));
+                    p.shape(to, 0, 0xe0b0, 1, (bg, bar));
+                }
+                Shape::Square => {}
+            }
+            // A round end is as good as a space.
+            let (from, to) = if scene.shape == Shape::Round { (from, to) } else { (from + 1, to - 1) };
+            let at = p.text(from, 0, &format!("{} ", i + 1), (fg, bg), false);
+            let name = cut(typed.unwrap_or(name), to.saturating_sub(at + typed.is_some() as usize));
+            let at = p.text(at, 0, &name, (fg, bg), here);
             if typed.is_some() {
-                p.text(at, 0, "▏", (accent, colors.1), false);
+                p.text(at, 0, "▏", (fg, bg), false);
             }
             end = x + w;
         }
         p.text(end, 0, " + ", (soft, bar), true);
+        let from = scene.cols - scene.buttons_width();
+        for (i, (button, shape, name)) in BUTTONS.iter().enumerate().filter(|_| from < scene.cols) {
+            let (x, over) = (from + i * BUTTON, scene.over == Some(*button));
+            let (fg, bg) = if over { colors.active_tab } else { (soft, bar) };
+            p.clear(Rect { x, y: 0, w: BUTTON, h: 1 }, Some(Cell([0, fg, bg, fg])));
+            p.shape(x + 1, 0, *shape, 2, (fg, bg));
+            if over && let Some(at) = from.checked_sub(width(name) + 1).filter(|at| *at >= end + PLUS) {
+                p.text(at, 0, name, (fore, bar), false);
+            }
+        }
     }
 
     if let (Some((name, keys)), Some(r)) = (&scene.hint, scene.hint_rect()) {
@@ -287,11 +399,11 @@ pub fn paint(scene: &Scene, atlas: &mut Atlas, fonts: &mut Fonts, palette: &[u32
                 p.text(r.x, y, &format!("├{across}┤"), (line, bar), false);
                 continue;
             }
-            let bg = if m.over == Some(i) { here } else { bar };
-            p.clear(Rect { x: r.x + 1, y, w: r.w.saturating_sub(2), h: 1 }, Some(Cell([0, fore, bg, fore])));
+            let (fg, bg) = if m.over == Some(i) { colors.active_tab } else { (fore, bar) };
+            p.clear(Rect { x: r.x + 1, y, w: r.w.saturating_sub(2), h: 1 }, Some(Cell([0, fg, bg, fg])));
             p.text(r.x, y, "│", (line, bar), false);
             p.text(r.x + r.w - 1, y, "│", (line, bar), false);
-            p.text(r.x + 2, y, &cut(name, r.w.saturating_sub(4)), (fore, bg), false);
+            p.text(r.x + 2, y, &cut(name, r.w.saturating_sub(4)), (fg, bg), false);
         }
         p.text(r.x, r.y + r.h - 1, &format!("╰{across}╯"), (line, bar), false);
     }
@@ -362,7 +474,7 @@ mod tests {
     fn text(scene: &Scene) -> Vec<String> {
         let mut fonts = Fonts::new("monospace", 16.0).unwrap();
         let mut atlas = Atlas::new((fonts.m.w, fonts.m.h));
-        let palette = std::array::from_fn(|i| i as u32);
+        let colors = Colors::default();
         // Which glyph is which letter.
         let mut names = std::collections::HashMap::from([(0, ' ')]);
         for c in "0123456789+abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ│─├┤┬┴┼╭╮╰╯•…▏←→↑↓,".chars() {
@@ -370,7 +482,13 @@ mod tests {
                 names.entry(atlas.letter(&mut fonts, c, bold, 1)).or_insert(c);
             }
         }
-        let cells = paint(scene, &mut atlas, &mut fonts, &palette);
+        for (code, name, cells) in [(boxdraw::LEFT, '(', 1), (boxdraw::RIGHT, ')', 1), (0xe0b0, '>', 1), (boxdraw::SPLIT_RIGHT, 'R', 2), (boxdraw::SPLIT_DOWN, 'D', 2), (boxdraw::MENU, 'M', 2)] {
+            let g = atlas.letter(&mut fonts, char::from_u32(code).unwrap(), false, cells);
+            (0..cells as u32).for_each(|i| {
+                names.insert(g + i, name);
+            });
+        }
+        let cells = paint(scene, &mut atlas, &mut fonts, &colors, (1, 2));
         cells.chunks(scene.cols).map(|r| r.iter().map(|c| c.map_or('.', |c| names[&c.0[0]])).collect()).collect()
     }
 
@@ -381,7 +499,7 @@ mod tests {
         let area = Rect { x: 0, y: 1, w: 40, h: 9 };
         let t = l.tab_mut();
         assert!(t.split(3, Some(Side::Right), area) && t.split(4, Some(Side::Down), area));
-        let mut s = Scene { cols: 40, rows: 10, tabs: vec![("one".into(), false), ("two".into(), false)], at: 1, places: t.places(area), borders: t.borders(area), active: 2, ..Scene::default() };
+        let mut s = Scene { cols: 40, rows: 10, tabs: vec![("one".into(), false), ("two".into(), false)], at: 1, places: t.places(area), borders: t.borders(area), active: 2, shape: Shape::Square, ..Scene::default() };
         assert_eq!(text(&s), [
             " 1 one  2 two  +                        ",
             "....................│...................",
@@ -422,8 +540,26 @@ mod tests {
     }
 
     #[test]
+    fn a_bar_with_shapes_and_buttons() {
+        let places = vec![Place { id: 1, rect: Rect { x: 0, y: 1, w: 44, h: 1 }, frame: None, pinned: false }];
+        let mut s = Scene { cols: 44, rows: 2, tabs: vec![("one".into(), false), ("two".into(), false)], buttons: true, places, active: 1, ..Scene::default() };
+        assert_eq!(text(&s)[0], "(1 one) (2 two)  +               RR  DD  MM ");
+        assert_eq!([0, 7, 8, 17, 20, 32, 35, 36, 43].map(|x| s.hit((x, 0))), [Hit::Tab(0), Hit::Tab(0), Hit::Tab(1), Hit::NewTab, Hit::Nothing, Hit::Button(Button::Right), Hit::Button(Button::Right), Hit::Button(Button::Down), Hit::Button(Button::Menu)]);
+        s.over = Some(Button::Down);
+        assert_eq!(text(&s)[0], "(1 one) (2 two)  +   Split down  RR  DD  MM ");
+        s.shape = Shape::Chevron;
+        assert_eq!(text(&s)[0], "> 1 one >> 2 two > + Split down  RR  DD  MM ");
+        // No room for them.
+        (s.cols, s.over) = (30, None);
+        assert_eq!(text(&s)[0], "> 1 one >> 2 two > +          ");
+        // Something typed shows where it goes on.
+        (s.shape, s.renaming) = (Shape::Round, Some("new".into()));
+        assert_eq!(text(&s)[0], "(1 new▏) (2 two)  +           ");
+    }
+
+    #[test]
     fn many_tabs_get_narrow() {
-        let mut s = Scene { cols: 40, rows: 3, tabs: vec![("a long name for a tab".into(), false); 12], at: 9, ..Scene::default() };
+        let s = Scene { cols: 40, rows: 3, tabs: vec![("a long name for a tab".into(), false); 12], at: 9, shape: Shape::Square, ..Scene::default() };
         let spots = tab_spots(&s);
         assert!(spots.iter().any(|t| t.0 == 9) && spots.iter().all(|t| t.1 + t.2 <= 37), "{spots:?}");
         assert_eq!((cut("漢漢漢", 4), cut("abc", 3)), ("漢…".into(), "abc".into()));

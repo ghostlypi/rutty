@@ -15,6 +15,13 @@ const ARMS: [u16; 128] = [
     0,0,0,0,0x0001,0x1000,0x0100,0x0010,0x0002,0x2000,0x0200,0x0020,0x0201,0x1020,0x0102,0x2010,
 ];
 
+/// Shapes of our own, where no font has any: the ends of a round tab, and what is on the buttons.
+pub const LEFT: u32 = 0x10ff00;
+pub const RIGHT: u32 = 0x10ff01;
+pub const SPLIT_RIGHT: u32 = 0x10ff02;
+pub const SPLIT_DOWN: u32 = 0x10ff03;
+pub const MENU: u32 = 0x10ff04;
+
 struct Canvas {
     w: i32,
     h: i32,
@@ -169,6 +176,31 @@ pub fn draw(c: char, w: usize, h: usize, thickness: usize) -> Option<Vec<u8>> {
                 (1.0 - nx.hypot(ny)) * r
             });
         }
+        LEFT | RIGHT => {
+            // The ends of a tab: round corners and a flat side.
+            let r = fw.min(fh * 0.45);
+            cv.shade(|x, y| {
+                let x = if code == LEFT { x } else { fw - x };
+                let (dx, dy) = (r - x, (y - fh / 2.0).abs() - (fh / 2.0 - r));
+                if dx > 0.0 && dy > 0.0 { r - dx.hypot(dy) } else { 1.0 }
+            });
+        }
+        SPLIT_RIGHT | SPLIT_DOWN => {
+            // A pane, and the new half of it.
+            let s = (w.min(h) * 3 / 4).max(5);
+            let (x, y) = ((w - s) / 2, (h - s) / 2);
+            cv.rect(x, y, x + s, y + s, 255);
+            cv.rect(x + t, y + t, x + s - t, y + s - t, 0);
+            match code {
+                SPLIT_RIGHT => cv.rect(x + s / 2, y, x + s, y + s, 255),
+                _ => cv.rect(x, y + s / 2, x + s, y + s, 255),
+            }
+        }
+        MENU => {
+            let s = (w.min(h) * 3 / 4).max(5);
+            let (x, step) = ((w - s) / 2, (s - t) / 2);
+            (0..3).for_each(|i| cv.rect(x, (h - s) / 2 + i * step, x + s, (h - s) / 2 + i * step + t, 255));
+        }
         _ => return None,
     }
     Some(cv.px)
@@ -198,6 +230,15 @@ mod tests {
         }
         assert_eq!(edges('╭'), [false, true, true, false]);
         assert_eq!(edges('╯'), [true, false, false, true]);
+    }
+
+    #[test]
+    fn tabs_have_round_ends() {
+        let on = |c: u32, x: usize, y: usize| draw(char::from_u32(c).unwrap(), 9, 19, 1).unwrap()[y * 9 + x] > 128;
+        for (c, out, inside) in [(LEFT, 0, 8), (RIGHT, 8, 0)] {
+            assert!(!on(c, out, 0) && !on(c, out, 18) && on(c, out, 9), "corners are cut off and the side is flat");
+            assert!((0..19).all(|y| on(c, inside, y)), "it joins the middle");
+        }
     }
 
     #[test]

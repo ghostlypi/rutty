@@ -112,7 +112,8 @@ class Screen:
 
     def rutty(self, *args, config="", env={}, debug=False):
         """`debug`: what it says to the compositor ends up in rutty.log."""
-        conf = self.write("config.toml", config)
+        # The bar takes a row, so only those have it that are about it.
+        conf = self.write("config.toml", config if "[tabs]" in config else config + "\n[tabs]\nbar = \"auto\"\nshape = \"square\"\n")
         log = open(self.path("rutty.log"), "w")  # no longer that of the last one
         env = {**self.env, **env, **({"WAYLAND_DEBUG": "1"} if debug else {})}
         p = subprocess.Popen([RUTTY, "--config", conf, *args], stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env)

@@ -5,7 +5,7 @@ use crate::graphics;
 use crate::keys;
 use crate::layout::{Border, Id, Rect, Side};
 use crate::session::front;
-use crate::ui::{Hit, Item, Menu};
+use crate::ui::{Button, Hit, Item, Menu};
 use crate::window::{App, folder};
 use crate::{find_url, open_url};
 #[cfg(target_os = "macos")]
@@ -649,6 +649,10 @@ impl App {
             m.over = *i;
             self.redraw();
         }
+        let over = if let Hit::Button(b) = hit { Some(b) } else { None };
+        if std::mem::replace(&mut self.over, over) != over {
+            self.redraw();
+        }
         let icon = match hit {
             Hit::Pane(_) => CursorIcon::Text,
             Hit::Border(b) if b.upright => CursorIcon::ColResize,
@@ -689,6 +693,18 @@ impl App {
                 // A click next to the menu only closes it.
                 Hit::Menu(i) => return self.choose(i),
                 Hit::NewTab if code == 0 => return self.new_tab(),
+                Hit::Button(b) if code == 0 => {
+                    match b {
+                        Button::Right => drop(self.act(Action::NewPane(Some(Side::Right)))),
+                        Button::Down => drop(self.act(Action::NewPane(Some(Side::Down)))),
+                        Button::Menu => {
+                            self.open_menu(false);
+                            // Below the bar.
+                            self.menu.iter_mut().for_each(|m| m.at.1 = 1);
+                        }
+                    }
+                    return;
+                }
                 Hit::Tab(i) => {
                     self.go_to_tab(i);
                     match code {
@@ -719,7 +735,7 @@ impl App {
                     self.activate(id);
                     self.grab = Some(Grab::Pane(id));
                 }
-                Hit::NewTab | Hit::Nothing => return,
+                Hit::NewTab | Hit::Button(_) | Hit::Nothing => return,
             }
         }
         let Some(Grab::Pane(id)) = self.grab else {

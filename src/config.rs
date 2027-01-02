@@ -1,5 +1,6 @@
 //! Configuration: Alacritty's keys (the subset below) as JSON or TOML. Falls back to
 //! Alacritty's own config file so an existing setup carries over unchanged.
+use crate::ui::{Colors, Shape};
 use crate::layout::Side;
 use crate::tire::Corner;
 use crate::flow::{Mode, Rate};
@@ -413,6 +414,12 @@ pub struct Config {
     pub columns: usize,
     pub lines: usize,
     pub padding: u32,
+    /// The bar is there with a single tab too.
+    pub tab_bar: bool,
+    pub tab_shape: Shape,
+    pub tab_buttons: bool,
+    /// Of what we draw ourselves.
+    pub ui: Colors,
     /// Text, background, and the background of the one that was jumped to. None leaves errors as they are.
     pub errors: Option<[u32; 3]>,
     /// Show how many there are, with arrows to click on.
@@ -554,8 +561,37 @@ impl Config {
         if fps == Some(None) {
             eprintln!("rutty: output.fps must be a number, \"vsync\", \"2x\" (any multiple) or \"uncapped\"");
         }
+        let shape = get(t, "tabs.shape").map(|v| v.as_str().and_then(Shape::parse));
+        if shape == Some(None) {
+            eprintln!("rutty: tabs.shape must be \"round\", \"chevron\" or \"square\"");
+        }
+        let tab_bar = get(t, "tabs.bar").map(|v| ["always", "auto"].iter().position(|n| v.as_str() == Some(n)));
+        if tab_bar == Some(None) {
+            eprintln!("rutty: tabs.bar must be \"always\" or \"auto\"");
+        }
+        let ui = {
+            let (fore, back) = (pal[256], pal[257]);
+            let c = |name: &str, d: u32| col(format!("colors.ui.{name}"), d);
+            let bar = (c("foreground", fore), c("background", mix(back, fore, 10)));
+            let soft = mix(bar.1, bar.0, 65);
+            let accent = c("accent", pal[10]);
+            Colors {
+                bar,
+                soft,
+                accent,
+                tab: (c("tab_foreground", soft), c("tab_background", mix(bar.1, bar.0, 12))),
+                active_tab: (c("active_tab_foreground", back), c("active_tab_background", accent)),
+                bell: c("bell", pal[11]),
+                line: c("line", mix(back, fore, 35)),
+                active_line: c("active_line", accent),
+            }
+        };
         Config {
             file: None,
+            tab_bar: tab_bar.flatten() != Some(1),
+            tab_shape: shape.flatten().unwrap_or_default(),
+            tab_buttons: get(t, "tabs.buttons").and_then(Value::as_bool).unwrap_or(true),
+            ui,
             output: output.flatten().unwrap_or(Mode::Auto),
             tire: tire.flatten().unwrap_or(Some(Corner::TopRight)),
             fps: fps.flatten().unwrap_or(Rate::Refresh(1.0)),
@@ -765,6 +801,17 @@ mod tests {
         assert_eq!(c("").map(|e| e[0]), Some(0xc55555));
         assert_eq!(c("[errors]\nforeground = \"#010203\"\nbackground = \"#040506\"").map(|e| (e[0], e[1])), Some((0x010203, 0x040506)));
         assert_eq!(c("[errors]\nhighlight = false"), None);
+    }
+
+    #[test]
+    fn looks_of_the_bar() {
+        let c = |s: &str| Config::from_table(&s.parse().unwrap());
+        let d = c("[colors.primary]\nforeground = \"#ffffff\"\nbackground = \"#000000\"");
+        assert!(d.tab_bar && d.tab_buttons && d.tab_shape == Shape::Round);
+        assert_eq!((d.ui.bar, d.ui.active_line, d.ui.active_tab), ((0xffffff, 0x191919), d.palette[10], (0, d.palette[10])));
+        let c = c("[tabs]\nbar = \"auto\"\nshape = \"chevron\"\nbuttons = false\n[colors.ui]\naccent = \"#ff7f50\"\nactive_line = \"#20c997\"\ntab_background = \"#f5e6d3\"");
+        assert!(!c.tab_bar && !c.tab_buttons && c.tab_shape == Shape::Chevron);
+        assert_eq!((c.ui.active_tab.1, c.ui.active_line, c.ui.tab.1), (0xff7f50, 0x20c997, 0xf5e6d3));
     }
 
     #[test]

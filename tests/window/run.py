@@ -801,6 +801,34 @@ def panes_split_by_mouse(s):
 
 
 @test
+def a_bar_with_one_tab(s):
+    """It is there from the start, in the colors of the settings, and its buttons work. The shell has the lines that were asked for."""
+    at = aim(s)
+    t, got = Panes(s), {}
+    config = """[tabs]\nshape = "round"\n[window.dimensions]\ncolumns = 100\nlines = 29
+[colors.ui]\nbackground = "#102030"\nactive_tab_background = "#ff7f50"\ntab_background = "#f5e6d3"\nactive_line = "#20c997\""""
+
+    def do():
+        t.wait(1)
+        got["first"] = t.size(1)
+        s.click(*at(89.5, 0.5)), t.wait(2)                          # split right
+        s.click(*at(93.5, 0.5)), t.wait(3)                          # split down
+        s.click(*at(97.5, 0.5)), s.click(*at(97.5, 1 + 1.5 + 5)), t.wait(4)   # the menu: new tab
+        s.click(*at(3, 0.5)), s.type("x")
+        time.sleep(0.2)
+        got["keys"] = [t.keys(n) for n in (1, 2, 3, 4)]
+        s.move(*at(50, 10))
+
+    p = s.picture(config=config, after=7000, do=do)
+    same(got, {"first": "100x29", "keys": [b"", b"", b"x", b""]}, "size and keys")
+    same(panes(p, (5, 10), (5, 70), (25, 70)), [1, 2, 3], "panes")
+    tab, other, bar = p.at(3 * p.cw + 1, 1), p.cell(0, 60), p.cell(0, 70)
+    same(tab, (255, 127, 80), "the active tab")
+    same((other, bar), ((16, 32, 48),) * 2, "the bar")
+    same(p.at(0, 0), (16, 32, 48), "a corner that is cut off")
+
+
+@test
 def tabs_by_key_and_mouse(s):
     at = aim(s)
     t, got = Panes(s), {}

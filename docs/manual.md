@@ -115,9 +115,28 @@ can do with it. Where a program uses the mouse, that is Shift and a right click.
 | drag the line between two | make one larger |
 | click a tab, or the `+` | go there, or open a new one |
 | drag a tab, double-click it, right-click it | move it, rename it, more |
+| click a button at the right end of the bar | split right, split down, or open the menu |
 | drag a floating pane's upper edge, or its right or lower one | move it, or resize it |
 
-The bar with the tabs is only there when there are several. A tab that rang is yellow. Floating panes lie over the
+`"tabs"` says what the bar looks like:
+
+    "tabs": { "bar": "always", "shape": "round", "buttons": true }
+
+`"bar": "auto"` shows it only when there are several tabs. `shape` is `"round"`, `"chevron"` as in Zellij, or `"square"`.
+The colors of what rutty draws itself follow those of the text, unless `"colors"` has others:
+
+    "colors": { "ui": { "background": "#1e1e1e", "foreground": "#f5e6d3", "accent": "#ff7f50" } }
+
+| In `"ui"` | |
+| --- | --- |
+| `background`, `foreground` | the bar, the menu and the hints in the last row |
+| `tab_background`, `tab_foreground` | a tab |
+| `active_tab_background`, `active_tab_foreground` | the tab you are in, and what the mouse is over in the menu |
+| `accent` | the tab you are in and the keys in the hints, unless they have their own |
+| `line`, `active_line` | lines between panes, and around the one you are in |
+| `bell` | the name of a tab that rang |
+
+A tab that rang is yellow. Floating panes lie over the
 others. Alt+F hides and shows them, apart from those that you pin.
 
 New panes and tabs start in the folder of the one you are in. A pane closes when its shell ends. Closing one in which

@@ -183,6 +183,8 @@ pub struct App {
     patience: Duration,
     /// The other windows, and what they take: sessions and bytes.
     pub others: Vec<(u64, String)>,
+    /// The button under the mouse.
+    pub over: Option<ui::Button>,
     /// When memory was last shared out.
     shared_at: Instant,
     tell_at: Option<Instant>,
@@ -235,6 +237,7 @@ impl App {
             link_at: None,
             patience: Duration::from_secs(1),
             others: vec![],
+            over: None,
             shared_at: Instant::now(),
             tell_at: None,
             told_what: Value::Null,
@@ -278,7 +281,7 @@ impl App {
     }
 
     fn has_bar(&self) -> bool {
-        self.layout.tabs.len() > 1 || self.renaming.is_some()
+        self.cfg.tab_bar || self.layout.tabs.len() > 1 || self.renaming.is_some()
     }
 
     pub fn is_visible(&self, id: Id) -> bool {
@@ -296,7 +299,9 @@ impl App {
             return Err("that window is not there any more".into());
         }
         let mut fonts = self.fonts.take().unwrap().join().map_err(|_| "font loading crashed")??;
+        // The bar is on top of the lines that were asked for.
         let grid = if self.initial_grid { (self.cfg.columns, self.cfg.lines) } else { (100, 30) };
+        let grid = (grid.0, grid.1 + self.has_bar() as usize);
         let pad = 2 * self.cfg.padding as usize;
         let mut size = LogicalSize::new((grid.0 * fonts.m.w + pad) as f64, (grid.1 * fonts.m.h + pad) as f64);
         if let Some(s) = &stored {
@@ -342,7 +347,8 @@ impl App {
             Some(s) => self.restore(s, cell)?,
             None => {
                 let (id, dir, command) = (self.layout.tab().active, self.opts.dir.take(), self.opts.command.take());
-                self.start(id, command, dir, None, size, cell)?;
+                let area = self.area();
+                self.start(id, command, dir, None, Size { cols: area.w, lines: area.h }, cell)?;
             }
         }
         for key in more {
@@ -733,6 +739,9 @@ impl App {
             rows: self.grid.1,
             tabs,
             at: self.layout.at,
+            shape: self.cfg.tab_shape,
+            buttons: self.cfg.tab_buttons,
+            over: self.over,
             renaming: self.renaming.clone(),
             titles: places.iter().filter(|p| p.frame.is_some()).map(|p| (p.id, self.label(p.id))).collect(),
             borders: tab.borders(area),
@@ -812,7 +821,7 @@ impl App {
         } else {
             let repaint = switched || scene != w.scene || w.paper_age != w.atlas.age;
             if repaint {
-                w.paper = ui::paint(&scene, &mut w.atlas, &mut w.fonts, &self.cfg.palette);
+                w.paper = ui::paint(&scene, &mut w.atlas, &mut w.fonts, &self.cfg.ui, (self.cfg.palette[256], self.cfg.palette[257]));
                 w.paper_age = w.atlas.age;
             }
             let c = &mut w.canvas;
@@ -1220,16 +1229,18 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(_) => self.relayout(),
+            WindowEvent::CursorLeft { .. } if self.over.take().is_some() => self.redraw(),
             WindowEvent::ScaleFactorChanged { scale_factor, mut inner_size_writer } => {
                 self.scale = scale_factor;
                 self.relayout();
+                let bar = self.has_bar() as usize;
                 if let (true, Some(w)) = (self.initial_grid, &self.win) {
                     // Keep the configured columns and lines at the display's real scale.
                     let m = w.fonts.m;
                     let pad = 2 * self.cfg.padding;
                     let _ = inner_size_writer.request_inner_size(PhysicalSize::new(
                         (self.cfg.columns * m.w) as u32 + pad,
-                        (self.cfg.lines * m.h) as u32 + pad,
+                        ((self.cfg.lines + bar) * m.h) as u32 + pad,
                     ));
                 }
                 self.initial_grid = false;
