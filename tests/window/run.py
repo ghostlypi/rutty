@@ -706,6 +706,101 @@ def video_keeps_up(s):
     assert " 0 dropped" in said, said
 
 
+# In place of the sound server: takes as long as real sound does and writes down what it gets.
+PULSE = """#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <time.h>
+#include <stdint.h>
+static FILE *f; static double end;
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+void *pa_simple_new(char *a, char *b, int c, char *d, char *name, void *e, void *g, void *h, int *err) {
+    if (getenv("HEARD_NOTHING")) return 0;
+    FILE *n = fopen(getenv("HEARD_NAMES"), "a"); fprintf(n, "%s\\n", name); fclose(n);
+    f = fopen(getenv("HEARD"), "ab"); end = now(); return f; }
+int pa_simple_write(void *s, void *b, size_t n, int *e) {
+    double t = now(); if (end < t) end = t; end += n / 192000.0; fwrite(b, 1, n, f); fflush(f);
+    if (end - t > 0.1) usleep((end - t - 0.1) * 1e6); return 0; }
+uint64_t pa_simple_get_latency(void *s, int *e) { double l = end - now(); return l > 0 ? l * 1e6 : 0; }
+int pa_simple_flush(void *s, int *e) { end = 0; return 0; }
+int pa_simple_drain(void *s, int *e) { double l = end - now(); if (l > 0) usleep(l * 1e6); return 0; }
+void pa_simple_free(void *s) { fclose(f); }
+"""
+
+
+class Music:
+    """Tones of some seconds, and what is heard of them."""
+    def __init__(self, s, **tones):
+        if not shutil.which("ffmpeg") or not shutil.which("cc"):
+            raise Skip("no ffmpeg or C compiler")
+        self.s = s
+        os.mkdir(s.path("album")), os.mkdir(s.path("lib"))
+        ff = lambda *a: subprocess.run(["ffmpeg", "-v", "error", "-y", *a], check=True)
+        ff("-f", "lavfi", "-i", "color=c=0x20c040:s=200x200", "-frames:v", "1", s.path("album/cover.png"))
+        for name, seconds in tones.items():
+            tone = ["-f", "lavfi", "-i", f"sine=f=440:d={seconds}:r=48000"]
+            ff(*tone, "-i", s.path("album/cover.png"), "-map", "0", "-map", "1", "-disposition:v", "attached_pic", "-c:v", "png",
+               "-metadata", f"title=Song {name}", "-metadata", "artist=Somebody", s.path(f"album/{name}.flac"))
+        subprocess.run(["cc", "-w", "-shared", "-fPIC", "-o", s.path("lib/libpulse-simple.so.0"), s.write("pulse.c", PULSE)], check=True)
+        s.env.update(LD_LIBRARY_PATH=s.path("lib"), HEARD=s.path("heard"), HEARD_NAMES=s.path("names"))
+
+    def command(self, *args):
+        return ["-e", os.path.dirname(RUTTY) + "/rutty-view", *args]
+
+    def heard(self):
+        """Seconds, and how many of them were not silent."""
+        b = read(self.s.path("heard"))
+        loud = sum(any(b[i:i + 1920]) for i in range(0, len(b), 1920))
+        return len(b) / 192000, loud / 100
+
+    def names(self):
+        return read(self.s.path("names")).decode().split("\n")[:-1]
+
+
+@test
+def music_plays_one_after_the_other(s):
+    m = Music(s, a=1.5, z=1)
+    p = s.rutty(*m.command(s.path("album")))
+    p.wait(10)  # by itself, without stopping at the cover that lies there
+    same(m.names(), ["Song a", "Song z"], "songs")
+    total, loud = m.heard()
+    assert abs(total - 2.5) < 0.05 and abs(loud - 2.5) < 0.1, (total, loud)
+
+
+@test
+def music_has_a_cover_and_keys(s):
+    m, got = Music(s, a=300), {}
+
+    def do():
+        until(lambda: m.heard()[0] > 0.3, 5, "the sound")
+        s.type(" "), time.sleep(0.3)
+        got["paused"] = m.heard()[0]
+        time.sleep(0.6)
+        got["still"] = m.heard()[0]
+        s.type(" "), time.sleep(0.4)
+        got["on"] = m.heard()[0]
+        s.type("m"), time.sleep(0.6)
+        got["muted"] = m.heard()
+        s.key("Right"), time.sleep(0.5)
+        s.type("m"), s.key("Up"), time.sleep(0.5)
+
+    p = s.picture(*m.command(s.path("album/a.flac")), after=6500, do=do)
+    same(got["paused"], got["still"], "nothing while paused")
+    assert got["on"] > got["still"] + 0.2, got
+    assert got["muted"][0] - got["muted"][1] > 0.3, got
+    same(len(m.names()), 3, "starts: one, and two for going elsewhere")
+    same([p.at(p.w // 2, y)[1] > 150 for y in (p.h // 2 - 2 * p.ch,)], [True], "the cover")
+    assert not p.blank(29, 1, 20), "the state"
+
+
+@test
+def music_without_a_sound_server_says_so(s):
+    m = Music(s, a=5)
+    s.env["HEARD_NOTHING"] = "1"
+    s.rutty("-e", "sh", "-c", " ".join(m.command(s.path("album/a.flac"))[1:]) + f" 2> {s.path('said')}").wait(8)
+    assert b"neither PipeWire nor PulseAudio" in read(s.path("said")), read(s.path("said"))
+
+
 def check(f, hz):
     t = time.time()
     try:

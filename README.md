@@ -136,7 +136,7 @@ Not supported: X11.
 | --- | --- | --- |
 | rutty | the terminal's window: drawing, keys, settings, packages | |
 | [rutty-terminal](https://jit.ghostlypi.com/ghostlypi/rutty-terminal) | the emulator: what programs print, the screen, history | `term/` |
-| [rutty-viewer](https://jit.ghostlypi.com/ghostlypi/rutty-viewer) | `rutty-view`, for pictures and video | `view/` |
+| [rutty-viewer](https://jit.ghostlypi.com/ghostlypi/rutty-viewer) | `rutty-view`, for pictures, video and music | `view/` |
 
 ## Honorable Mentions
 aehmttw -- Graphics Guru\

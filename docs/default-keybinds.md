@@ -1,7 +1,7 @@
 # Default keybinds
 
 - [rutty](#rutty): the terminal itself
-- [rutty-view](#rutty-view): pictures and video
+- [rutty-view](#rutty-view): pictures, video and music
 
 The keys for panes and tabs are Zellij's. When Zellij runs in rutty, they are for Zellij.
 
@@ -126,7 +126,7 @@ to change these keys.
 | +, - | zoom in, out |
 | 0, 1 | fit the window, actual size |
 
-**Video**
+**Video and music**
 
 | Key | Does |
 | --- | --- |
@@ -134,7 +134,7 @@ to change these keys.
 | Left, Right | back, forward 5 seconds |
 | Down, Up | back, forward 1 minute |
 | Home | start |
-| . | next frame, while paused |
+| . | next frame, while paused; video only |
 | 9, 0 | quieter, louder |
 | M | mute |
 | L | repeat |

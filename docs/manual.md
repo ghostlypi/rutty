@@ -45,7 +45,7 @@ for the same version again, use `dnf reinstall`.
   for example: `"window": { "option_as_alt": "Both" }`, or `"OnlyLeft"` or `"OnlyRight"`.
 - Without a font in the settings it is Menlo.
 - Each frame is drawn whole, since Metal does not keep the last one.
-- Videos have no sound, and the processor decodes them.
+- Videos have no sound, and the processor decodes them. Music does not play yet.
 
 ## Configuration
 
@@ -275,18 +275,23 @@ Sixel images work too, for programs that know nothing better, also through Zelli
 text: what is written over one replaces it there. rutty keeps up to 128 MB of them, and forgets the
 oldest first.
 
-`rutty-view` shows pictures and plays video. It is a separate program, built along with rutty
+`rutty-view` shows pictures and plays video and music. It is a separate program, built along with rutty
 and on `PATH` inside it when it sits next to the `rutty` binary.
 
     rutty-view photo.jpg        # printed; stays in the scrollback
     rutty-view -b photo.jpg     # whole window, with zoom
     rutty-view ~/Pictures       # browse a folder
     rutty-view clip.mp4         # Space, arrows, m, 9 0, q
+    rutty-view song.flac        # the same keys
+    rutty-view ~/Music/Album    # one after the other; n, p
     curl -s ... | rutty-view -
 
 Pictures (PNG, JPEG, GIF, WebP, SVG, TIFF, BMP, TGA, ICO, QOI, HDR, PNM) are decoded in Rust.
-Video, and AVIF, HEIC, JPEG XL and PSD, need `ffmpeg` and `ffprobe` installed. Sound goes
+Video, music (MP3, FLAC, Ogg, Opus, AAC, WAV and what else ffmpeg knows), and AVIF, HEIC, JPEG XL and PSD, need `ffmpeg` and `ffprobe` installed. Sound goes
 through PulseAudio or PipeWire.
+
+With music comes its cover, if the file has one. At the end the next one starts, and after the last rutty-view ends. `l`
+repeats the one that plays. It goes on while its tab is hidden.
 
 `viewer.decode` says which chip decodes video: `"auto"` (the AMD or Intel graphics card, never
 waking an NVIDIA one), `"cpu"`, `"amd"`, `"intel"`, `"nvidia"`, or a device such as
